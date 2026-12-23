@@ -89,6 +89,6 @@ jobs:
             - `checksums-sha256.txt` — checksum SHA-256
 
             > Rilis pertama & experimental: belum semua game .vxp pasti jalan. Kalau ada game yang error/black screen, buka panel **Log Emulator** di layar game, screenshot/paste teks log-nya untuk laporan bug. File game tidak disertakan.
-        files: |
-          dist/halah-vxp-emulator-v1.0.0.apk
-          dist/checksums-sha256.txt
+          files: |
+            dist/halah-vxp-emulator-v1.0.0.apk
+            dist/checksums-sha256.txt
