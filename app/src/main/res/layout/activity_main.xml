@@ -66,6 +66,14 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:text="Coba Demo Keypad (tanpa file)" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnAbout"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Tentang Aplikasi" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
@@ -106,7 +114,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:padding="16dp"
-                    android:text="Kompatibilitas (v1.0.0)\n• Format: ELF .vxp, .vxp terkompresi zlib, dan .axf ELF\n• Resolusi layar mengikuti petunjuk nama file, misalnya game_240x320.vxp (default 240×320)\n• Ini rilis awal/experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
+                    android:text="Kompatibilitas (v1.1.0)\n• Format: ELF .vxp/.axf, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Ini rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
                     android:textColor="#334155"
                     android:textSize="13sp" />
             </com.google.android.material.card.MaterialCardView>

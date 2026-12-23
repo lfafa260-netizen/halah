@@ -57,15 +57,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.0.0.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.0.0.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.1.0.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.1.0.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.0.0
+          name: halah-vxp-emulator-v1.1.0
           path: dist/*
           if-no-files-found: error
 
@@ -73,14 +73,16 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.0.0' }}
-          name: Halah VXP Emulator v1.0.0
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.1.0' }}
+          name: Halah VXP Emulator v1.1.0
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.0.0
+            ## Halah VXP Emulator v1.1.0
 
             Emulator ringan **MediaTek MRE (.vxp/.axf)** untuk Android dengan UI Material yang simpel.
+
+            **Baru di v1.1.0:** dukungan layout terkompresi penuh — stream **raw LZMA1** & zlib per bagian (RO/RW + descriptor 40-byte sebelum tag block), stream utuh LZMA/XZ/deflate, resolusi layar dari tag VDE10, boot protocol flat (R9/boot block/resolver slot), dan halaman **Tentang Aplikasi** di dalam aplikasi.
 
             ### Cara pakai
             1. Install APK ini.
@@ -88,10 +90,10 @@ jobs:
             3. Ketuk game-nya di library untuk memainkannya dengan layar virtual + keypad.
 
             ### Isi release
-            - `halah-vxp-emulator-v1.0.0.apk` — APK debug-signed (bisa langsung di-install untuk testing)
+            - `halah-vxp-emulator-v1.1.0.apk` — APK debug-signed (bisa langsung di-install untuk testing)
             - `checksums-sha256.txt` — checksum SHA-256
 
             > Rilis pertama & experimental: belum semua game .vxp pasti jalan. Kalau ada game yang error/black screen, buka panel **Log Emulator** di layar game, screenshot/paste teks log-nya untuk laporan bug. File game tidak disertakan.
           files: |
-            dist/halah-vxp-emulator-v1.0.0.apk
+            dist/halah-vxp-emulator-v1.1.0.apk
             dist/checksums-sha256.txt

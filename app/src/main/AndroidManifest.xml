@@ -10,6 +10,11 @@
         android:theme="@style/Theme.Halah">
 
         <activity
+            android:name=".AboutActivity"
+            android:label="Tentang Aplikasi"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".EmulatorActivity"
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:label="Emulator"

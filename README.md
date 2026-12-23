@@ -22,9 +22,12 @@ File game **tidak** disertakan di repo/APK ini — bawa file `.vxp` punya kamu s
 
 - Loader paket MRE:
   - ELF 32-bit little-endian ARM (`.vxp` reguler & `.axf`)
-  - `.vxp` terkompresi zlib (byte pertama `0x78`) dan gzip
+  - **Layout terkompresi** (yang dipakai kebanyakan game Gameloft/dsb.): stream RO & RW terpisah — masing-masing **zlib** atau **raw LZMA1** (prefix 5-byte props+dict) — dideskripsikan descriptor 40-byte `compress_ads_elf_info` tepat sebelum tag block, direkonstruksi jadi flat image RO+RW+BSS (entry di offset 0)
+  - Stream utuh: zlib, gzip, `.lzma` (alone), raw LZMA1, XZ, raw deflate
   - Pemetaan segmen `PT_LOAD`, relokasi dinamis ARM (ABS32/RELATIVE/GLOB_DAT/JUMP_SLOT), simbol `vm_main`, section `.init_array`
-  - Deteksi resolusi layar dari nama file (`240x320`, `176x220`, dst.)
+  - Boot protocol firmware: R9=data base, boot block 5-word (`SP`, resolver, heap base/limit, stack size), publikasi resolver slot `vm_get_sym_entry` untuk image flat
+  - Deteksi resolusi layar dari nama file (`240x320`, `176x220`) **atau tag VDE10 0x10**, plus nama aplikasi & RAM minimum dari tag block
+  - Dekompresi LZMA/XZ memakai XZ for Java (`org.tukaani:xz`, lisensi publik)
 - Interpreter CPU ARMv5TE user-mode (implementasi sendiri, tanpa library/native code):
   - ARM state: data-processing, multiply/long-multiply, load/store word/byte/halfword/signed, block transfer, branch/BL/BX/BLX, SWP
   - Thumb-1 lengkap + subset Thumb-2 yang umum (BL/B.W wide, MOVW/MOVT, data-processing modified-immediate)
@@ -35,9 +38,9 @@ File game **tidak** disertakan di repo/APK ini — bawa file `.vxp` punya kamu s
   - Heap guest (`malloc/calloc/free/realloc`), `memcpy/memset` dkk., `sprintf/vsprintf`, waktu & random
   - `vm_get_vm_tag` best-effort (tag 5 = versi SDK)
 
-## Keterbatasan (jujur, v1.0.0)
+## Keterbatasan (jujur, v1.1.0)
 
-- Ini rilis pertama & **experimental**. Belum semua game `.vxp` pasti bisa jalan — terutama yang memakai API grafis/audio/network tingkat lanjut, format kompresi LZMA/raw, atau boot protocol selain GCC-style `gcc_entry`.
+- Masih **experimental**, tapi per v1.1.0 format terkompresi **LZMA/zlib sudah didukung**. Belum semua game `.vxp` pasti bisa jalan — terutama yang memakai API grafis/audio/network tingkat lanjut atau boot protocol selain GCC-style `gcc_entry`/flat ADS.
 - **Audio belum ada** (MIDI/PCM di-stub return 0). **Network** (HTTP/socket) belum tersedia.
 - Mapping kode tombol keypad & konstanta pesan event mengikuti tebakan urutan enum SDK yang umum; kalau game tertentu tidak merespons tombol, log emulator akan menunjukkan kode apa yang terkirim — kirim info itu saat lapor bug.
 - CPU interpreter bersifat "safe subset": instruksi yang belum didukung dilewati & dicatat di log, bukan crash.

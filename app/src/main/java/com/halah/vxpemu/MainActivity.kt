@@ -49,6 +49,9 @@ class MainActivity : AppCompatActivity() {
             intent.putExtra(EmulatorActivity.EXTRA_DEMO, true)
             startActivity(intent)
         }
+        findViewById<MaterialButton>(R.id.btnAbout).setOnClickListener {
+            startActivity(Intent(this, AboutActivity::class.java))
+        }
 
         handleViewIntent(intent)
         refreshGames()
@@ -191,7 +194,17 @@ class MainActivity : AppCompatActivity() {
                             appendLine("Segmen PT_LOAD: ${info.segments.count { it.type == 1 }}")
                             info.symbols["vm_main"]?.let { appendLine("vm_main: 0x${it.toString(16)}") }
                         }
+                        info.appName?.let { appendLine("Nama aplikasi (tag): $it") }
+                        info.flat?.let {
+                            appendLine("Layout flat terkompresi:")
+                            appendLine("• RO=${it.roSize} RW=${it.rwSize} BSS=${it.bssSize}")
+                        }
+                        info.ramKb?.let { appendLine("RAM minimum (tag): $it kB") }
                         info.screenHint?.let { appendLine("Layar (dari nama file): ${it.first}x${it.second}") }
+                        info.tagResolution?.let { appendLine("Layar (tag 0x10): ${it.first}x${it.second}") }
+                        if (info.tagIds.isNotEmpty()) {
+                            appendLine("Tag VDE10: " + info.tagIds.joinToString(", ") { "0x" + it.toString(16) })
+                        }
                         info.error?.let { appendLine("Error: $it") }
                         if (info.strings.isNotEmpty()) {
                             appendLine()

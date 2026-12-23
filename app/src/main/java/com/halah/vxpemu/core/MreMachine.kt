@@ -36,8 +36,11 @@ class MreMachine(
     private val onLog: (String) -> Unit
 ) {
     companion object {
+        const val MSG_PAINT = 1
+        const val MSG_ACTIVE = 2
+        const val MSG_INACTIVE = 3
         const val MSG_CREATE = 4
-        const val MSG_PAINT = 2
+        const val MSG_QUIT = 5
         const val MSG_KEY = 6
         const val KEY_EVENT_DOWN = 0
         const val KEY_EVENT_UP = 1
@@ -104,6 +107,7 @@ class MreMachine(
 
     // layers / canvas
     private var canvasAddr = 0
+    private var flatResolverAddr = 0
     private var canvasW = 0
     private var canvasH = 0
 
@@ -175,6 +179,7 @@ class MreMachine(
         allocSizes.clear()
         freeBlocks.clear()
         canvasAddr = 0
+        flatResolverAddr = 0
         canvasW = 0
         canvasH = 0
         sysevtCb = 0; kbdCb = 0; timerCb = 0; penCb = 0
@@ -210,6 +215,11 @@ class MreMachine(
         }
         if (fatal) return
         if (!cpu.halted) {
+            // The guest startup relocation/BSS clear may overwrite the
+            // resolver slot; re-publish vm_get_sym_entry every frame.
+            if (flatResolverAddr != 0) {
+                memory.write32(flatResolverAddr, ArmCpu.API_BASE)
+            }
             cpu.runSlice(SLICE)
             return
         }
@@ -252,20 +262,31 @@ class MreMachine(
             log("Gagal membaca ${f.name}: ${e.message}")
             return
         }
-        val elf = VxpLoader.elfBytes(bytes)
-        if (elf == null) {
-            fatal = true
-            val head = bytes.take(4).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
-            drawMessage("Format .vxp tidak didukung", "Header: $head", "Hanya ELF ARM dan zlib ELF yang didukung.")
-            log("Format tidak dikenal (header $head). File ini mungkin LZMA/raw — belum didukung v1.0.0.")
-            return
+        val loaded = when (val result = VxpLoader.loadPackage(bytes, f.name)) {
+            is LoadResult.Ok -> result.pkg
+            is LoadResult.Fail -> {
+                fatal = true
+                val head = bytes.take(4).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                drawMessage(
+                    "Format .vxp tidak didukung",
+                    "Header: $head",
+                    result.reason.take(90)
+                )
+                log("Format tidak dikenal (header $head): ${result.reason}")
+                return
+            }
         }
-        val info = VxpLoader.inspect(bytes, f.name)
-        val hint = info.screenHint
+        val info = loaded.info
+        val hint = info.screenHint ?: info.tagResolution
         if (hint != null && (hint.first != screenW || hint.second != screenH)) {
             resizeScreen(hint.first, hint.second)
-            log("Layar mengikuti nama file: ${hint.first}x${hint.second}")
+            log("Layar mengikuti ${if (info.screenHint != null) "nama file" else "tag resolusi"}: ${hint.first}x${hint.second}")
         }
+        if (loaded.flat != null) {
+            bootFlat(loaded, f.name)
+            return
+        }
+        val elf = loaded.image
         var minVaddr = Int.MAX_VALUE
         for (seg in info.segments) {
             if (seg.type != 1) continue
@@ -296,9 +317,19 @@ class MreMachine(
             log("ELF tidak punya entry point dan simbol vm_main/_start/main.")
             return
         }
-        // gcc_entry(entry_ptr, init_array_start, init_array_count) boot protocol:
-        // R0 = vm_get_sym_entry, SP = guest stack, LR = exit sentinel.
+        // Boot protocol (firmware): R9 = data base just above the image,
+        // five-word boot block at R9-0x80 [SP, vm_get_sym_entry, heap_base,
+        // heap_limit, stack_size], R0 = vm_get_sym_entry slot (also the
+        // gcc_entry first argument), SP = guest stack, LR = exit sentinel.
         val initArray = info.sectionByName(".init_array")
+        val imageEnd = info.segments.filter { it.type == 1 }
+            .map { (it.vaddr.toLong() and 0xFFFFFFFFL) + (it.memSz.toLong() and 0xFFFFFFFFL) }
+            .maxOrNull() ?: 0L
+        val dataBase = if (imageEnd in 1..0x7E000000L) {
+            ((((imageEnd + 3) and 0xFFFFFFFCL) + 0x80L).toInt())
+        } else 0
+        if (dataBase != 0) writeBootBlock(dataBase, dataBase)
+        cpu.r[9] = dataBase
         cpu.r[13] = STACK_TOP
         cpu.r[14] = ArmCpu.EXIT_ADDR
         cpu.r[15] = entry and 0xFFFFFFFE.toInt()
@@ -310,6 +341,61 @@ class MreMachine(
             "Boot ${f.name} (${VxpLoader.formatSize(bytes.size)}, ${info.format}) " +
                 "entry=0x${entry.toString(16)} segmen=${info.segments.count { it.type == 1 }} " +
                 "vm_main=${info.symbols["vm_main"]?.let { "0x" + it.toString(16) } ?: "-"} " +
+                "layar=${screenW}x$screenH"
+        )
+    }
+
+    /** Five-word boot argument block below the data segment + idle words above SP. */
+    private fun writeBootBlock(dataBase: Int, heapBase: Int) {
+        if (dataBase == 0) return
+        val stackSize = 128 * 1024
+        val heapLimit = maxOf(heapBase, STACK_TOP - stackSize)
+        val argsBase = dataBase - 0x80
+        val words = intArrayOf(STACK_TOP, ArmCpu.API_BASE, heapBase, heapLimit, stackSize)
+        for (i in words.indices) {
+            memory.write32(argsBase + i * 4, words[i])
+        }
+        for (i in 0..3) {
+            memory.write32(STACK_TOP + i * 4, ArmCpu.EXIT_ADDR)
+        }
+    }
+
+    /**
+     * Boot a compressed flat image (no ELF header): read-only code mapped at
+     * the image base, writable data relocated to the R9 static base with the
+     * initialised copy left at its link address (the startup stub copies it),
+     * BSS zero tail, resolver slot published with vm_get_sym_entry.
+     */
+    private fun bootFlat(loaded: LoadedPackage, fileName: String) {
+        val flat = loaded.flat ?: return
+        val image = loaded.image
+        val imageBase = 0x00100000
+        memory.writeBytes(imageBase, image)
+        val roEnd = imageBase + flat.roSize
+        val alignedBoot = (roEnd + flat.rwSize + 3) and 0xFFFFFFFC.toInt()
+        val dataBase = alignedBoot + 0x80
+        if (flat.rwSize > 0) {
+            memory.writeBytes(dataBase, image, flat.roSize, flat.rwSize)
+        }
+        val heapBase = dataBase + flat.rwSize + flat.bssSize
+        writeBootBlock(dataBase, heapBase)
+        val slot = VxpLoader.findFlatResolverSlot(image)
+        flatResolverAddr = if (slot != null && slot in 0..0x100000) dataBase + slot else 0
+        if (flatResolverAddr != 0) {
+            memory.write32(flatResolverAddr, ArmCpu.API_BASE)
+        }
+        cpu.r[9] = dataBase
+        cpu.r[0] = ArmCpu.API_BASE // vm_get_sym_entry slot
+        cpu.r[1] = 0
+        cpu.r[2] = 0
+        cpu.r[13] = STACK_TOP
+        cpu.r[14] = ArmCpu.EXIT_ADDR
+        cpu.r[15] = imageBase
+        cpu.thumb = false
+        log(
+            "Boot flat terkompresi $fileName (${loaded.formatDesc}) " +
+                "RO=${flat.roSize} RW=${flat.rwSize} BSS=${flat.bssSize} " +
+                "dataBase=0x${dataBase.toString(16)} resolverSlot=${slot?.let { "0x" + it.toString(16) } ?: "-"} " +
                 "layar=${screenW}x$screenH"
         )
     }
