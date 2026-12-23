@@ -1,0 +1,99 @@
+name: Build APK & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - main
+      - "arena/**"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish GitHub Release with the APK"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK packages
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME" || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          echo "sdkmanager=$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Write local.properties
+        run: echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
+
+      - name: Install Gradle 8.9 and generate wrapper
+        run: |
+          curl -L --fail -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
+
+      - name: Build debug APK (installable, debug-signed)
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.1.0.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.1.0.apk > checksums-sha256.txt)
+          ls -lh dist
+          cat dist/checksums-sha256.txt
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: halah-vxp-emulator-v1.1.0
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.1.0' }}
+          name: Halah VXP Emulator v1.1.0
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            ## Halah VXP Emulator v1.1.0
+
+            Emulator ringan **MediaTek MRE (.vxp/.axf)** untuk Android dengan UI Material yang simpel.
+
+            **Baru di v1.1.0:** dukungan layout terkompresi penuh — stream **raw LZMA1** & zlib per bagian (RO/RW + descriptor 40-byte sebelum tag block), stream utuh LZMA/XZ/deflate, resolusi layar dari tag VDE10, boot protocol flat (R9/boot block/resolver slot), dan halaman **Tentang Aplikasi** di dalam aplikasi.
+
+            ### Cara pakai
+            1. Install APK ini.
+            2. Ketuk **Tambah Game .vxp**, pilih file game .vxp/.axf dari penyimpanan HP.
+            3. Ketuk game-nya di library untuk memainkannya dengan layar virtual + keypad.
+
+            ### Isi release
+            - `halah-vxp-emulator-v1.1.0.apk` — APK debug-signed (bisa langsung di-install untuk testing)
+            - `checksums-sha256.txt` — checksum SHA-256
+
+            > Rilis pertama & experimental: belum semua game .vxp pasti jalan. Kalau ada game yang error/black screen, buka panel **Log Emulator** di layar game, screenshot/paste teks log-nya untuk laporan bug. File game tidak disertakan.
+          files: |
+            dist/halah-vxp-emulator-v1.1.0.apk
+            dist/checksums-sha256.txt
