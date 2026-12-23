@@ -1,0 +1,201 @@
+package com.halah.vxpemu
+
+import android.os.Bundle
+import android.view.MotionEvent
+import android.view.View
+import android.widget.ImageView
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import com.google.android.material.button.MaterialButton
+import com.halah.vxpemu.core.MreMachine
+import java.io.File
+
+class EmulatorActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_PATH = "vxp_path"
+        const val EXTRA_DEMO = "vxp_demo"
+    }
+
+    private lateinit var machine: MreMachine
+    private lateinit var screenView: ImageView
+    private lateinit var statusText: TextView
+    private lateinit var logText: TextView
+    private lateinit var logScroll: ScrollView
+    private lateinit var btnPause: MaterialButton
+
+    @Volatile private var running = true
+    @Volatile private var paused = false
+    @Volatile private var resetRequested = false
+
+    private val logLock = Any()
+    private val pendingLog = StringBuilder()
+    private val uiLog = StringBuilder()
+    private var emuThread: Thread? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_emulator)
+
+        screenView = findViewById(R.id.screenView)
+        statusText = findViewById(R.id.statusText)
+        logText = findViewById(R.id.logText)
+        logScroll = findViewById(R.id.logScroll)
+        btnPause = findViewById(R.id.btnPause)
+
+        val demo = intent.getBooleanExtra(EXTRA_DEMO, false)
+        val path = intent.getStringExtra(EXTRA_PATH)
+        val file: File? = if (path != null) File(path) else null
+
+        findViewById<TextView>(R.id.gameTitle).text =
+            if (demo) "Demo Keypad" else (file?.name ?: "Emulator")
+
+        machine = MreMachine(this, file, demo) { msg ->
+            synchronized(logLock) {
+                pendingLog.append(msg).append('\n')
+                if (pendingLog.length > 16000) {
+                    pendingLog.delete(0, pendingLog.length - 16000)
+                }
+            }
+        }
+        screenView.setImageBitmap(machine.frameBitmap)
+
+        bindKey(R.id.btnLsk, MreMachine.KEY_LSK)
+        bindKey(R.id.btnRsk, MreMachine.KEY_RSK)
+        bindKey(R.id.btnUp, MreMachine.KEY_UP)
+        bindKey(R.id.btnDown, MreMachine.KEY_DOWN)
+        bindKey(R.id.btnLeft, MreMachine.KEY_LEFT)
+        bindKey(R.id.btnRight, MreMachine.KEY_RIGHT)
+        bindKey(R.id.btnOk, MreMachine.KEY_OK)
+        bindKey(R.id.btnStar, MreMachine.KEY_STAR)
+        bindKey(R.id.btnHash, MreMachine.KEY_HASH)
+        bindKey(R.id.btn1, MreMachine.KEY_1)
+        bindKey(R.id.btn2, MreMachine.KEY_2)
+        bindKey(R.id.btn3, MreMachine.KEY_3)
+        bindKey(R.id.btn4, MreMachine.KEY_4)
+        bindKey(R.id.btn5, MreMachine.KEY_5)
+        bindKey(R.id.btn6, MreMachine.KEY_6)
+        bindKey(R.id.btn7, MreMachine.KEY_7)
+        bindKey(R.id.btn8, MreMachine.KEY_8)
+        bindKey(R.id.btn9, MreMachine.KEY_9)
+        bindKey(R.id.btn0, MreMachine.KEY_0)
+        bindKey(R.id.btnCall, MreMachine.KEY_CALL)
+        bindKey(R.id.btnEnd, MreMachine.KEY_END)
+
+        btnPause.setOnClickListener {
+            paused = !paused
+            btnPause.text = if (paused) "Lanjut" else "Jeda"
+        }
+        findViewById<MaterialButton>(R.id.btnReset).setOnClickListener {
+            resetRequested = true
+            paused = false
+            btnPause.text = "Jeda"
+            appendUiLog("— restart —\n")
+        }
+        findViewById<MaterialButton>(R.id.btnExit).setOnClickListener {
+            finish()
+        }
+
+        startGuestThread(demo)
+    }
+
+    private fun bindKey(viewId: Int, code: Int) {
+        val btn = findViewById<View>(viewId) ?: return
+        btn.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    machine.pressKey(code, true)
+                    v.isPressed = true
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    machine.pressKey(code, false)
+                    v.isPressed = false
+                    true
+                }
+                else -> false
+            }
+        }
+        // Accessibility / keyboard activation path.
+        btn.setOnClickListener {
+            machine.pressKey(code, true)
+            machine.pressKey(code, false)
+        }
+    }
+
+    private fun startGuestThread(demo: Boolean) {
+        val thread = Thread({
+            try {
+                machine.start()
+                var lastUiAt = 0L
+                while (running) {
+                    if (resetRequested) {
+                        resetRequested = false
+                        machine.resetMachine()
+                    }
+                    if (!paused) {
+                        machine.tick()
+                    }
+                    val now = System.currentTimeMillis()
+                    if (now - lastUiAt >= 50) {
+                        lastUiAt = now
+                        val bmp = machine.frameBitmap
+                        val status = buildStatus(demo)
+                        val chunk = synchronized(logLock) {
+                            val s = pendingLog.toString()
+                            pendingLog.setLength(0)
+                            s
+                        }
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            screenView.setImageBitmap(bmp)
+                            statusText.text = status
+                            if (chunk.isNotEmpty()) {
+                                appendUiLog(chunk)
+                            }
+                        }
+                    }
+                    try {
+                        Thread.sleep(10)
+                    } catch (e: InterruptedException) {
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                synchronized(logLock) {
+                    pendingLog.append("FATAL: ").append(e.message).append('\n')
+                }
+            }
+        }, "vxp-guest")
+        thread.isDaemon = true
+        emuThread = thread
+        thread.start()
+    }
+
+    private fun buildStatus(demo: Boolean): String {
+        if (demo) return "Demo • layar ${machine.screenW}x${machine.screenH} • coba tombol keypad di bawah"
+        val base = "Berjalan • ${machine.instructionCount} instruksi • layar ${machine.screenW}x${machine.screenH}"
+        val reason = machine.haltReasonText
+        return if (machine.isHalted && reason.isNotEmpty() && reason != "guest returned") {
+            "$base • berhenti: $reason"
+        } else {
+            base
+        }
+    }
+
+    private fun appendUiLog(chunk: String) {
+        uiLog.append(chunk)
+        if (uiLog.length > 16000) {
+            uiLog.delete(0, uiLog.length - 16000)
+        }
+        logText.text = uiLog.toString()
+        logScroll.post { logScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+
+    override fun onDestroy() {
+        running = false
+        emuThread?.interrupt()
+        super.onDestroy()
+    }
+}
