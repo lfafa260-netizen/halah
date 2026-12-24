@@ -195,6 +195,11 @@ class EmulatorActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         running = false
+        try {
+            machine.releaseAudio()
+        } catch (e: Exception) {
+            // teardown must not fail
+        }
         emuThread?.interrupt()
         super.onDestroy()
     }

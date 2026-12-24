@@ -38,7 +38,7 @@ File game **tidak** disertakan di repo/APK ini — bawa file `.vxp` punya kamu s
   - Heap guest (`malloc/calloc/free/realloc`), `memcpy/memset` dkk., `sprintf/vsprintf`, waktu & random
   - `vm_get_vm_tag` best-effort (tag 5 = versi SDK)
 
-## Keterbatasan (jujur, v1.1.0)
+## Keterbatasan (jujur, v1.2.0)
 
 - Masih **experimental**, tapi per v1.1.0 format terkompresi **LZMA/zlib sudah didukung**. Belum semua game `.vxp` pasti bisa jalan — terutama yang memakai API grafis/audio/network tingkat lanjut atau boot protocol selain GCC-style `gcc_entry`/flat ADS.
 - **Audio belum ada** (MIDI/PCM di-stub return 0). **Network** (HTTP/socket) belum tersedia.
