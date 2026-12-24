@@ -12,9 +12,12 @@ package com.halah.vxpemu.core
  * Writing R15 sets the target and R15 bit0 selects Thumb state again (ARM-mode
  * targets are even, Thumb return addresses set by BL are odd).
  *
- * Addresses in [API_BASE, API_BASE+0x100000) are not real memory: fetching
+ * Addresses in [API_BASE, API_BASE+0x10000) are not real memory: fetching
  * there traps into the host (MreMachine) which provides the vm_* services.
- * Fetching EXIT_ADDR means the guest entry point / a guest callback returned.
+ * Fetching IDLE_ADDR means the guest entry point / a guest callback returned
+ * to the firmware. Both constants mirror the reference VxpEmu machine ABI
+ * (API_BASE 0xF0000000, IDLE 0xFFFF0000) because the guest sees them in the
+ * boot block, R0 and the resolver slot.
  */
 class ArmCpu(
     private val memory: GuestMemory,
@@ -69,12 +72,12 @@ class ArmCpu(
         instructions++
         val pc = r[15] and 0xFFFFFFFE.toInt()
         curPc = pc
-        if (pc in API_BASE until EXIT_ADDR + 0x1000) {
-            if (pc >= EXIT_ADDR) {
-                halted = true
-                haltReason = "guest returned"
-                return
-            }
+        if (pc in IDLE_ADDR until IDLE_ADDR + 0x1000) {
+            halted = true
+            haltReason = "guest returned"
+            return
+        }
+        if (pc in API_BASE until API_END) {
             onApiTrap(pc - API_BASE)
             return
         }
@@ -109,8 +112,10 @@ class ArmCpu(
 
     private fun regWrite(n: Int, value: Int) {
         if (n == 15) {
+            // Interworking write (BX/BLX/loads/POP): bit 0 selects the
+            // instruction set; in ARM state the low two bits do not exist.
             thumb = (value and 1) == 1
-            r[15] = value and 0xFFFFFFFE.toInt()
+            r[15] = if (thumb) value and 0xFFFFFFFE.toInt() else value and 0xFFFFFFFC.toInt()
         } else {
             r[n] = value
         }
@@ -118,7 +123,7 @@ class ArmCpu(
 
     /** Direct relative branch: target is an instruction address, Thumb state is preserved. */
     private fun branchDirect(target: Int) {
-        r[15] = target and 0xFFFFFFFE.toInt()
+        r[15] = if (thumb) target and 0xFFFFFFFE.toInt() else target and 0xFFFFFFFC.toInt()
     }
 
     private fun setNZ(v: Int) {
@@ -572,27 +577,46 @@ class ArmCpu(
         val imm = thumbExpandImm(ins, ins2)
         val a = if (rn == 15) 0 else regRead(rn)
         when (opcode) {
-            0 -> { // AND / TST
+            0 -> { // AND / TST (Rd=15 is the flag-only test form)
                 val v = a and imm
-                if (rd == 15) { if (setFlags) setNZ(v) } else r[rd] = v
+                if (rd != 15) r[rd] = v
                 if (setFlags) setNZ(v)
             }
-            1 -> { val v = a and imm.inv(); if (rd != 15) r[rd] = v; if (setFlags) setNZ(v) }
-            2 -> { // ORR / MOV (Rn=15)
-                val v = (if (rn == 15) 0 else a) or imm
-                if (rd == 15) regWrite(15, v) else r[rd] = v
+            1 -> { // BIC
+                val v = a and imm.inv()
+                if (rd != 15) r[rd] = v
                 if (setFlags) setNZ(v)
             }
-            4 -> { // EOR / TEQ
+            2 -> { // ORR / MOV (Rn=15); MOV to PC branches
+                val v = a or imm
+                if (rd == 15 && rn == 15) regWrite(15, v) else if (rd != 15) r[rd] = v
+                if (setFlags) setNZ(v)
+            }
+            4 -> { // EOR / TEQ (Rd=15 is flag-only)
                 val v = a xor imm
-                if (rd == 15) { if (setFlags) setNZ(v) } else r[rd] = v
+                if (rd != 15) r[rd] = v
                 if (setFlags) setNZ(v)
             }
-            8 -> { val v = addOp(a, imm, 0, setFlags); if (rd == 15) branchDirect(v) else r[rd] = v }
-            10 -> { val v = addOp(a, imm, flagC.toInt(), setFlags); if (rd != 15) r[rd] = v }
-            13 -> { val v = subOp(a, imm, 0, setFlags); if (rd == 15) regWrite(15, v) else r[rd] = v }
-            11 -> { val v = subOp(a, imm, if (flagC) 0 else 1, setFlags); if (rd != 15) r[rd] = v }
-            14 -> { val v = subOp(imm, a, 0, setFlags); if (rd != 15) r[rd] = v }
+            8 -> { // ADD / CMN (Rd=15 with S=1 is CMN: flags only, no branch)
+                val v = addOp(a, imm, 0, setFlags)
+                if (rd == 15) { if (!setFlags) branchDirect(v) } else r[rd] = v
+            }
+            10 -> { // ADC
+                val v = addOp(a, imm, flagC.toInt(), setFlags)
+                if (rd != 15) r[rd] = v
+            }
+            13 -> { // SUB / CMP (Rd=15 with S=1 is CMP: flags only)
+                val v = subOp(a, imm, 0, setFlags)
+                if (rd == 15) { if (!setFlags) regWrite(15, v) } else r[rd] = v
+            }
+            11 -> { // SBC
+                val v = subOp(a, imm, if (flagC) 0 else 1, setFlags)
+                if (rd != 15) r[rd] = v
+            }
+            14 -> { // RSB
+                val v = subOp(imm, a, 0, setFlags)
+                if (rd != 15) r[rd] = v
+            }
             else -> noteUnsupported(ins, curPc)
         }
     }
@@ -622,11 +646,12 @@ class ArmCpu(
         if (cond == 15) {
             // BLX immediate (bits27-25 = 101)
             if ((ins ushr 25) and 7 == 5) {
+                // BLX immediate: always switches to Thumb state.
                 val h = (ins ushr 24) and 1
                 var off = ins and 0xFFFFFF
                 if (off and 0x800000 != 0) off -= 0x1000000
                 r[14] = curPc + 4
-                thumb = false
+                thumb = true
                 r[15] = curPc + 8 + (off shl 2) + (h shl 1)
             }
             return
@@ -785,8 +810,12 @@ class ArmCpu(
         val rn = (ins ushr 16) and 0xF
         val rd = (ins ushr 12) and 0xF
         val offset = if (regOffset) {
-            if ((ins ushr 4) and 1 == 1) { noteUnsupported(ins, curPc); 0 }
-            else regRead(ins and 0xF)
+            // Register offset with an immediate shift (bit 4 is 0 in valid
+            // encodings). The shift must be applied — using the raw register
+            // value loads from the wrong address for `ldr r0, [r1, r2, lsl #2]`.
+            val shiftType = (ins ushr 5) and 3
+            val shiftAmt = (ins ushr 7) and 0x1F
+            shiftImm(regRead(ins and 0xF), shiftType, shiftAmt).value
         } else {
             ins and 0xFFF
         }
@@ -897,7 +926,9 @@ class ArmCpu(
                 i++
             }
         }
-        if (writeback && ((list ushr rn) and 1) == 0) {
+        // Writeback always applies on stores (the stored value of Rn is the
+        // original); on loads a loaded Rn wins over the writeback value.
+        if (writeback && rn != 15 && (!load || ((list ushr rn) and 1) == 0)) {
             r[rn] = if (up) base + count * 4 else base - count * 4
         }
         if (hasPc) regWrite(15, pcValue)
@@ -958,7 +989,13 @@ class ArmCpu(
     }
 
     companion object {
-        val API_BASE: Int = 0x7F000000.toInt()
-        val EXIT_ADDR: Int = 0x7F100000.toInt()
+        /** Magic slot region: slot i lives at API_BASE + i*4 (vm_get_sym_entry is slot 0). */
+        val API_BASE: Int = 0xF0000000.toInt()
+        val API_END: Int = 0xF0010000.toInt()
+        /** Firmware idle marker: fetching here means the guest returned. */
+        val IDLE_ADDR: Int = 0xFFFF0000.toInt()
+
+        /** Backwards-compatible alias for the idle marker. */
+        val EXIT_ADDR: Int = IDLE_ADDR
     }
 }
