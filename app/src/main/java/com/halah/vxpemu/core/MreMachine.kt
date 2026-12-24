@@ -2318,7 +2318,7 @@ class MreMachine(
     private fun applyAudioGain() {
         val g = audioGain()
         try {
-            audioTrack?.setVolume(g, g)
+            audioTrack?.setVolume(g)
         } catch (e: Exception) { /* ignore */ }
         try {
             mediaPlayer?.setVolume(g, g)
