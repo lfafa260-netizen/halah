@@ -997,7 +997,7 @@ object VxpLoader {
         var maxSymbol = 0
 
         fun readRelTable(tableAddr: Int, size: Int, ent: Int, isRela: Boolean) {
-            if (ent != if (isRela) 12 else 8 || size <= 0) return
+            if (ent != (if (isRela) 12 else 8) || size <= 0) return
             val start = vaddrToOffset(image, segments, tableAddr, size) ?: return
             var i = 0
             while (i < size / ent) {

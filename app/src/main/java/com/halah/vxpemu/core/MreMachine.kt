@@ -663,7 +663,7 @@ class MreMachine(
                 )
             }
             val thunk = RAM_BASE + imageEnd + 0x20 + 4 * thunks.size
-            memory.write32(thunk, 0xE12FFF1E) // BX LR
+            memory.write32(thunk, 0xE12FFF1E.toInt()) // BX LR
             thunks[symbol.name] = thunk
         }
         var applied = 0
