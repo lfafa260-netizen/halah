@@ -52,7 +52,16 @@ jobs:
           /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
 
       - name: Build debug APK (installable, debug-signed)
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          set +e
+          ./gradlew assembleDebug --stacktrace > /tmp/build.log 2>&1
+          code=$?
+          echo "gradle exit=$code"
+          grep -E "^e: |error:|FAILED|What went wrong" /tmp/build.log | head -60 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
+          tail -30 /tmp/build.log
+          exit $code
 
       - name: Prepare release assets
         run: |
