@@ -108,6 +108,12 @@ class MreMachine(
         private const val MEMORY_MOVE_LIMIT = 1024 * 1024
         private const val MAX_COPY = 64 * 1024 * 1024
         private const val SLICE = 300_000
+        // Total instructions a single guest callback (CREATE/PAINT/key/timer)
+        // may run before callGuest gives up and discards its progress. A
+        // heavy first PAINT (resource load + decompression + first draw)
+        // needs millions of instructions — far beyond one SLICE — so this
+        // budget must be generous (see callGuest).
+        private const val CALLBACK_INSTRUCTION_BUDGET = 32_000_000
         private const val INSTRUCTIONS_PER_TICK = 6000L
 
         private val NOOP_DYNAMIC_IMPORTS = setOf(
@@ -1967,7 +1973,24 @@ class MreMachine(
         cpu.r[14] = ArmCpu.IDLE_ADDR
         setPc(cb)
         try {
-            cpu.runSlice(SLICE)
+            // Run the callback to completion (guest returns to IDLE),
+            // slicing repeatedly. A single SLICE is NOT enough: a heavy
+            // PAINT (resource load + decompression + first draw) runs
+            // millions of instructions, and restoring registers after one
+            // slice discarded all progress — every PAINT restarted from
+            // scratch and never reached the screen flush (black screen).
+            var budget = CALLBACK_INSTRUCTION_BUDGET
+            while (!cpu.halted && budget > 0) {
+                val n = cpu.runSlice(SLICE)
+                budget -= n
+                if (n == 0) break
+            }
+            if (!cpu.halted) {
+                logOnce(
+                    "callback-budget",
+                    "Callback 0x${cb.toString(16)} melebihi anggaran $CALLBACK_INSTRUCTION_BUDGET instruksi dan dihentikan. Kirim pesan ini sebagai laporan bug."
+                )
+            }
         } catch (e: Exception) {
             log("Callback 0x${cb.toString(16)} crash: ${e.message}")
         }
