@@ -158,43 +158,47 @@ class ArmCpu(
         return res
     }
 
-    private class Shifted(val value: Int, val carry: Boolean)
+    // Shift results are packed into a Long (value in bits 0..31, carry in
+    // bit 32) instead of allocating a small object per instruction — the
+    // interpreter executes tens of millions of shifts per second of gameplay.
+    private fun packShift(value: Int, carry: Boolean): Long =
+        (value.toLong() and 0xFFFFFFFFL) or (if (carry) 1L shl 32 else 0L)
 
-    private fun shiftImm(value: Int, type: Int, amount: Int): Shifted {
+    private fun shiftImm(value: Int, type: Int, amount: Int): Long {
         if (amount == 0) {
             return when (type) {
-                3 -> Shifted(regReadCarryRrx(value), flagC) // RRX handled by caller flag
-                else -> Shifted(value, flagC)
+                3 -> packShift(regReadCarryRrx(value), flagC) // RRX handled by caller flag
+                else -> packShift(value, flagC)
             }
         }
         return when (type) {
-            0 -> Shifted(value shl amount, if (amount >= 32) false else ((value ushr (32 - amount)) and 1) == 1)
-            1 -> Shifted(value ushr amount, if (amount >= 32) value < 0 else ((value ushr (amount - 1)) and 1) == 1)
-            2 -> Shifted(value shr amount, if (amount >= 32) value < 0 else ((value ushr (amount - 1)) and 1) == 1)
+            0 -> packShift(value shl amount, if (amount >= 32) false else ((value ushr (32 - amount)) and 1) == 1)
+            1 -> packShift(value ushr amount, if (amount >= 32) value < 0 else ((value ushr (amount - 1)) and 1) == 1)
+            2 -> packShift(value shr amount, if (amount >= 32) value < 0 else ((value ushr (amount - 1)) and 1) == 1)
             else -> { // ROR
                 val a = amount and 31
-                if (a == 0) Shifted(value, value < 0)
-                else Shifted((value ushr a) or (value shl (32 - a)), ((value ushr (a - 1)) and 1) == 1)
+                if (a == 0) packShift(value, value < 0)
+                else packShift((value ushr a) or (value shl (32 - a)), ((value ushr (a - 1)) and 1) == 1)
             }
         }
     }
 
     private fun regReadCarryRrx(value: Int): Int = (flagC.toInt() shl 31) or (value ushr 1)
 
-    private fun rrx(value: Int): Shifted =
-        Shifted((flagC.toInt() shl 31) or (value ushr 1), (value and 1) == 1)
+    private fun rrx(value: Int): Long =
+        packShift((flagC.toInt() shl 31) or (value ushr 1), (value and 1) == 1)
 
-    private fun shiftReg(value: Int, type: Int, amountRaw: Int): Shifted {
+    private fun shiftReg(value: Int, type: Int, amountRaw: Int): Long {
         val amount = amountRaw and 0xFF
-        if (amount == 0) return Shifted(value, flagC)
+        if (amount == 0) return packShift(value, flagC)
         return when (type) {
-            0 -> if (amount >= 32) Shifted(0, false) else Shifted(value shl amount, ((value ushr (32 - amount)) and 1) == 1)
-            1 -> if (amount >= 32) Shifted(0, value < 0) else Shifted(value ushr amount, ((value ushr (amount - 1)) and 1) == 1)
-            2 -> if (amount >= 32) Shifted(if (value < 0) -1 else 0, value < 0) else Shifted(value shr amount, ((value ushr (amount - 1)) and 1) == 1)
+            0 -> if (amount >= 32) packShift(0, false) else packShift(value shl amount, ((value ushr (32 - amount)) and 1) == 1)
+            1 -> if (amount >= 32) packShift(0, value < 0) else packShift(value ushr amount, ((value ushr (amount - 1)) and 1) == 1)
+            2 -> if (amount >= 32) packShift(if (value < 0) -1 else 0, value < 0) else packShift(value shr amount, ((value ushr (amount - 1)) and 1) == 1)
             else -> {
                 val a = amount and 31
-                if (a == 0) Shifted(value, value < 0)
-                else Shifted((value ushr a) or (value shl (32 - a)), ((value ushr (a - 1)) and 1) == 1)
+                if (a == 0) packShift(value, value < 0)
+                else packShift((value ushr a) or (value shl (32 - a)), ((value ushr (a - 1)) and 1) == 1)
             }
         }
     }
@@ -216,9 +220,10 @@ class ArmCpu(
                 val rd = ins and 7
                 val v = regRead(rm)
                 val res = shiftImm(v, op, imm)
-                r[rd] = res.value
-                setNZ(res.value)
-                flagC = res.carry
+                val resValue = res.toInt()
+                r[rd] = resValue
+                setNZ(resValue)
+                flagC = (res ushr 32) != 0L
             }
             top == 0 -> { // 00011 add/subtract
                 val isImm = (ins ushr 10) and 1 == 1
@@ -304,12 +309,12 @@ class ArmCpu(
         when (op) {
             0 -> { val v = a and b; r[rd] = v; setNZ(v) }
             1 -> { val v = a xor b; r[rd] = v; setNZ(v) }
-            2 -> { val s = shiftReg(a, 0, b); r[rd] = s.value; setNZ(s.value); flagC = s.carry }
-            3 -> { val s = shiftReg(a, 1, b); r[rd] = s.value; setNZ(s.value); flagC = s.carry }
-            4 -> { val s = shiftReg(a, 2, b); r[rd] = s.value; setNZ(s.value); flagC = s.carry }
+            2 -> { val s = shiftReg(a, 0, b); val sv = s.toInt(); r[rd] = sv; setNZ(sv); flagC = (s ushr 32) != 0L }
+            3 -> { val s = shiftReg(a, 1, b); val sv = s.toInt(); r[rd] = sv; setNZ(sv); flagC = (s ushr 32) != 0L }
+            4 -> { val s = shiftReg(a, 2, b); val sv = s.toInt(); r[rd] = sv; setNZ(sv); flagC = (s ushr 32) != 0L }
             5 -> r[rd] = addOp(a, b, flagC.toInt(), true)
             6 -> r[rd] = subOp(a, b, if (flagC) 0 else 1, true)
-            7 -> { val s = shiftReg(a, 3, b); r[rd] = s.value; setNZ(s.value); flagC = s.carry }
+            7 -> { val s = shiftReg(a, 3, b); val sv = s.toInt(); r[rd] = sv; setNZ(sv); flagC = (s ushr 32) != 0L }
             8 -> setNZ(a and b) // TST
             9 -> { val v = subOp(0, b, 0, false); r[rd] = v; setNZ(v); flagC = b == 0 }
             10 -> subOp(a, b, 0, true) // CMP
@@ -726,20 +731,20 @@ class ArmCpu(
             val rs = (ins ushr 8) and 0xF
             val type = (ins ushr 5) and 3
             val s = shiftReg(regRead(rm), type, regRead(rs))
-            operand2 = s.value
-            shifterCarry = s.carry
+            operand2 = s.toInt()
+            shifterCarry = (s ushr 32) != 0L
         } else {
             val rm = ins and 0xF
             val type = (ins ushr 5) and 3
             val amount = (ins ushr 7) and 0x1F
             if (type == 3 && amount == 0) {
                 val s = rrx(regRead(rm))
-                operand2 = s.value
-                shifterCarry = s.carry
+                operand2 = s.toInt()
+                shifterCarry = (s ushr 32) != 0L
             } else {
                 val s = shiftImm(regRead(rm), type, amount)
-                operand2 = s.value
-                shifterCarry = s.carry
+                operand2 = s.toInt()
+                shifterCarry = (s ushr 32) != 0L
             }
         }
         val a = regRead(rn)
@@ -815,7 +820,7 @@ class ArmCpu(
             // value loads from the wrong address for `ldr r0, [r1, r2, lsl #2]`.
             val shiftType = (ins ushr 5) and 3
             val shiftAmt = (ins ushr 7) and 0x1F
-            shiftImm(regRead(ins and 0xF), shiftType, shiftAmt).value
+            shiftImm(regRead(ins and 0xF), shiftType, shiftAmt).toInt()
         } else {
             ins and 0xFFF
         }

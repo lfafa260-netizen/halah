@@ -86,11 +86,13 @@ class EmulatorActivity : AppCompatActivity() {
         btnPause.setOnClickListener {
             paused = !paused
             btnPause.text = if (paused) "Lanjut" else "Jeda"
+            btnPause.setIconResource(if (paused) R.drawable.ic_play_arrow else R.drawable.ic_pause)
         }
         findViewById<MaterialButton>(R.id.btnReset).setOnClickListener {
             resetRequested = true
             paused = false
             btnPause.text = "Jeda"
+            btnPause.setIconResource(R.drawable.ic_pause)
             appendUiLog("— restart —\n")
         }
         findViewById<MaterialButton>(R.id.btnExit).setOnClickListener {
@@ -102,25 +104,15 @@ class EmulatorActivity : AppCompatActivity() {
 
     private fun bindKey(viewId: Int, code: Int) {
         val btn = findViewById<View>(viewId) ?: return
-        btn.setOnTouchListener { v, event ->
+        // Observe touches only: returning false lets the MaterialButton keep
+        // its own ripple/pressed-state handling, so keys look and feel like
+        // real keypad keys instead of dead grey boxes.
+        btn.setOnTouchListener { _, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    machine.pressKey(code, true)
-                    v.isPressed = true
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    machine.pressKey(code, false)
-                    v.isPressed = false
-                    true
-                }
-                else -> false
+                MotionEvent.ACTION_DOWN -> machine.pressKey(code, true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> machine.pressKey(code, false)
             }
-        }
-        // Accessibility / keyboard activation path.
-        btn.setOnClickListener {
-            machine.pressKey(code, true)
-            machine.pressKey(code, false)
+            false
         }
     }
 
@@ -129,6 +121,7 @@ class EmulatorActivity : AppCompatActivity() {
             try {
                 machine.start()
                 var lastUiAt = 0L
+                var shownFrameVersion = -1
                 while (running) {
                     if (resetRequested) {
                         resetRequested = false
@@ -138,9 +131,10 @@ class EmulatorActivity : AppCompatActivity() {
                         machine.tick()
                     }
                     val now = System.currentTimeMillis()
-                    if (now - lastUiAt >= 50) {
+                    if (now - lastUiAt >= 33) {
                         lastUiAt = now
                         val bmp = machine.frameBitmap
+                        val version = machine.frameVersion
                         val status = buildStatus(demo)
                         val chunk = synchronized(logLock) {
                             val s = pendingLog.toString()
@@ -149,7 +143,13 @@ class EmulatorActivity : AppCompatActivity() {
                         }
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            screenView.setImageBitmap(bmp)
+                            // Only rebind the bitmap when the guest actually
+                            // presented a new frame; this keeps static
+                            // screens (and the whole UI) free of redraw churn.
+                            if (version != shownFrameVersion) {
+                                screenView.setImageBitmap(bmp)
+                                shownFrameVersion = version
+                            }
                             statusText.text = status
                             if (chunk.isNotEmpty()) {
                                 appendUiLog(chunk)
@@ -157,7 +157,7 @@ class EmulatorActivity : AppCompatActivity() {
                         }
                     }
                     try {
-                        Thread.sleep(10)
+                        Thread.sleep(5)
                     } catch (e: InterruptedException) {
                         break
                     }
