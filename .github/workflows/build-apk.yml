@@ -40,7 +40,7 @@ jobs:
           if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
           echo "sdkmanager=$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.0.12077973" "cmake;3.22.1"
 
       - name: Write local.properties
         run: echo "sdk.dir=${ANDROID_HOME:-/usr/local/lib/android/sdk}" > local.properties
@@ -66,15 +66,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.3.0.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.3.0.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.4.0.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.4.0.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.3.0
+          name: halah-vxp-emulator-v1.4.0
           path: dist/*
           if-no-files-found: error
 
@@ -82,19 +82,18 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.0' }}
-          name: Halah VXP Emulator v1.3.0
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.4.0' }}
+          name: Halah VXP Emulator v1.4.0
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.3.0
+            ## Halah VXP Emulator v1.4.0
 
             A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **What's new in v1.3.0**
-            - **Performance:** guest memory and the renderer were rewritten for speed — games that only rendered before now play far smoother. Guest RAM uses a boxing-free page table with fast 16/32-bit accesses, canvas read-back is bulk page-direct, unchanged frames skip recomposition entirely, and only changed screen rows are uploaded.
-            - **Audio:** the complete MRE audio surface is now wired up — `vm_audio_play_bytes`, `vm_audio_play_file`, `vm_audio_mixed_*`, `vm_midi_play` by path/resource/provider, `vm_audio_play_beep`, duration queries — with content-based routing (WAV → PCM, SMF MIDI → built-in synth, MP3/AMR/OGG → system media player) and looping background music.
-            - **Interface:** redesigned keypad and screens — proper Material 3 tonal/filled buttons with icons and ripples, automatic light/dark themes, and a cleaner game library.
+            **What's new in v1.4.0**
+            - **Native C engine:** the guest CPU and memory are no longer interpreted in Kotlin. The ARMv5TE/Thumb interpreter and guest RAM now run in compiled C (`halah_engine.c`, -O3) behind a thin JNI bridge, while Kotlin keeps the UI, the .vxp loader and the `vm_*` host services. Execution speed improves by roughly an order of magnitude — games that crawled below 1 fps should now play at full speed, and the emulator is more stable under heavy workloads.
+            - **Carried over from v1.3.0:** complete MRE audio surface (`vm_audio_*`, `vm_midi_*`) with content-based routing (WAV → PCM, SMF MIDI → built-in synth, MP3/AMR/OGG → system media player), and the redesigned Material 3 interface with proper tonal/filled buttons, icons, ripples and automatic light/dark themes.
 
             ### How to use
             1. Install this APK.
@@ -102,10 +101,10 @@ jobs:
             3. Tap the game in your library to play it on the virtual screen + keypad.
 
             ### Release contents
-            - `halah-vxp-emulator-v1.3.0.apk` — debug-signed APK (installable for testing)
+            - `halah-vxp-emulator-v1.4.0.apk` — debug-signed APK (installable for testing)
             - `checksums-sha256.txt` — SHA-256 checksums
 
             > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, open the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.3.0.apk
+            dist/halah-vxp-emulator-v1.4.0.apk
             dist/checksums-sha256.txt
