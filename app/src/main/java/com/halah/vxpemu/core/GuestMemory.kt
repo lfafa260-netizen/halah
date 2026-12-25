@@ -45,6 +45,42 @@ class GuestMemory {
 
     fun writeShorts(addr: Int, src: ShortArray) = nativeWriteShorts(handle, addr, src)
 
+    /**
+     * Composite the described 565 layers (guest RAM addresses in [addrs])
+     * into [argb] natively. [prev] is the previously presented frame used
+     * for change detection (null = track against the buffer itself).
+     * Returns intArrayOf(changed?1:0, firstRow, lastRow).
+     */
+    fun compose(
+        argb: IntArray, prev: IntArray?, sw: Int, sh: Int, fullClear: Boolean,
+        xs: IntArray, ys: IntArray, ws: IntArray, hs: IntArray,
+        addrs: IntArray, keys: IntArray, alphas: IntArray
+    ): IntArray = nativeCompose(
+        handle, argb, prev, sw, sh, fullClear, xs, ys, ws, hs, addrs, keys, alphas
+    )
+
+    /** Native 565 rectangle copy/blend between guest surfaces (pre-clipped). */
+    fun blit565(
+        dst: Int, dstStride: Int, src: Int, srcStride: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int, key: Int, alpha: Int
+    ) = nativeBlit565(handle, dst, dstStride, src, srcStride, dx, dy, sx, sy, w, h, key, alpha)
+
+    /** Native solid fill of a 565 guest surface rectangle (pre-clipped). */
+    fun fill565(addr: Int, stride: Int, x: Int, y: Int, w: Int, h: Int, color: Int) =
+        nativeFill565(handle, addr, stride, x, y, w, h, color)
+
+    /** Push a rectangle of a host 565 buffer into guest RAM (layer sync). */
+    fun pushShortsRect(
+        addr: Int, dstStride: Int, src: ShortArray, srcStride: Int,
+        x: Int, y: Int, w: Int, h: Int
+    ) = nativePushRect(handle, addr, dstStride, src, srcStride, x, y, w, h)
+
+    /** Native horizontally mirrored blit between guest surfaces (pre-clipped). */
+    fun mirror565(
+        dst: Int, dstStride: Int, src: Int, srcStride: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int
+    ) = nativeMirror565(handle, dst, dstStride, src, srcStride, dx, dy, sx, sy, w, h)
+
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeClear(handle: Long)
@@ -63,6 +99,31 @@ class GuestMemory {
     private external fun nativeFillZero(handle: Long, addr: Int, length: Int)
     private external fun nativeReadShorts(handle: Long, addr: Int, out: ShortArray)
     private external fun nativeWriteShorts(handle: Long, addr: Int, src: ShortArray)
+
+    private external fun nativeCompose(
+        handle: Long, argb: IntArray, prev: IntArray?, sw: Int, sh: Int,
+        fullClear: Boolean, xs: IntArray, ys: IntArray, ws: IntArray,
+        hs: IntArray, addrs: IntArray, keys: IntArray, alphas: IntArray
+    ): IntArray
+
+    private external fun nativeBlit565(
+        handle: Long, dst: Int, dstStride: Int, src: Int, srcStride: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int, key: Int, alpha: Int
+    )
+
+    private external fun nativeFill565(
+        handle: Long, addr: Int, stride: Int, x: Int, y: Int, w: Int, h: Int, color: Int
+    )
+
+    private external fun nativePushRect(
+        handle: Long, addr: Int, dstStride: Int, src: ShortArray, srcStride: Int,
+        x: Int, y: Int, w: Int, h: Int
+    )
+
+    private external fun nativeMirror565(
+        handle: Long, dst: Int, dstStride: Int, src: Int, srcStride: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int
+    )
 
     companion object {
         const val PAGE_SIZE = 4096

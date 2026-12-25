@@ -19,12 +19,12 @@
 - **Complete boot support** — ELF `ET_EXEC`/`ET_DYN` loading with dynamic relocations, entry-point discovery (`e_entry`, `gcc_entry`, `vm_main`), the firmware 5-word boot block, and a protected `vm_get_sym_entry` resolver slot.
 - **Every package layout** — plain ELF, the VRE 1.x flat layout (RO/RW scatter + BSS zero-fill), the Gameloft-style compressed layout (zlib-compressed RO/RW streams, raw LZMA1), and whole-stream containers (zlib, gzip, LZMA, XZ, raw deflate).
 - **Resources** — `.vm_res` directory parsing (absolute and section-relative offsets), standalone `.res` archives, and resource-name resolution from the guest's own screen-size data.
-- **Graphics** — guest-owned layered RGB565 canvases, pixel/line/rect drawing, blits, UCS-2/ANSI text, transparency and per-layer alpha composition. Frames are composed efficiently and only changed rows are uploaded to the screen, keeping frame rates smooth.
-- **Audio** — a built-in Standard MIDI File synthesizer, WAV decoding to PCM, and MP3/AMR/OGG/AAC playback through the system media player. The full `vm_audio_*` / `vm_midi_*` surface is implemented: play by bytes, by file path, by resource id or provider; mixed background play with looping; pause/resume/stop; beeps and duration queries.
+- **Graphics** — guest-owned layered RGB565 canvases, pixel/line/rect drawing, blits, UCS-2/ANSI text, transparency and per-layer alpha composition. Compositing, blits and fills run in native C (`engine_compose`/`engine_blit565`/`engine_fill565`): host drawing uses a dirty-rect shadow buffer synced to guest RAM in bulk, and only changed screen rows are uploaded per frame, keeping frame rates smooth.
+- **Audio** — a built-in Standard MIDI File synthesizer (soft-clip saturation instead of harsh clipping), WAV decoding to PCM with proper stereo-to-mono downmix, and MP3/AMR/OGG/AAC playback through the system media player. Background music and one-shot sound effects run on independent channels so effects never cut off the music. The full `vm_audio_*` / `vm_midi_*` surface is implemented: play by bytes, by file path, by resource id or provider; mixed background play with looping; pause/resume/stop; beeps and duration queries.
 - **Persistent guest filesystem** — the `vm_file_*` API is backed by app storage, so save games and settings survive between sessions.
 - **Input** — a feature-phone keypad (LSK/RSK soft keys, D-pad, OK, digits, `*`, `#`, Call/End) plus pen events, delivered through the same callback protocol as the firmware.
 - **Diagnostics** — a live emulator log panel, a per-game info dialog (format, segments, RAM tag, screen hints), and a demo keypad mode that needs no game file.
-- **Interface** — Material 3 design with automatic light/dark themes.
+- **Interface** — always-dark Material 3 design in the style of J2ME Loader / eka2l1: charcoal surfaces, teal accents and rounded keypad keys.
 
 ## Installation
 

@@ -180,9 +180,18 @@ class MreMachine(
         val buffer: ShortArray,
         var transparentColor: Int,
         var guestBuf: Int = 0,
-        var guestBufUsed: Boolean = false,
         var alpha: Int = 255
-    )
+    ) {
+        // Bounding box (exclusive max) of host-drawn pixels in [buffer] not
+        // yet pushed to guest RAM. Host draw ops write only the shadow
+        // buffer; pushLayerDirty() bulk-syncs the dirty rect to guest RAM
+        // before anything reads the surface from RAM.
+        var dirty: Boolean = false
+        var dirtyX0: Int = 0
+        var dirtyY0: Int = 0
+        var dirtyX1: Int = 0
+        var dirtyY1: Int = 0
+    }
 
     private class ImageEntry(
         var canvas: Int,
@@ -261,10 +270,14 @@ class MreMachine(
     private val unknownCounts = HashMap<String, Int>()
     private var logHaltShown = false
 
-    // audio
-    private var audioTrack: AudioTrack? = null
-    private var audioThread: Thread? = null
-    @Volatile private var audioStop = false
+    // audio: independent PCM channels so one-shot SFX never kill the
+    // background music track (the system mixer sums concurrent tracks)
+    private var bgmTrack: AudioTrack? = null
+    private var bgmThread: Thread? = null
+    @Volatile private var bgmStop = false
+    private var sfxTrack: AudioTrack? = null
+    private var sfxThread: Thread? = null
+    @Volatile private var sfxStop = false
     private var mediaPlayer: MediaPlayer? = null
     private var midiPlaying = false
     private var midiPaused = false
@@ -715,7 +728,6 @@ class MreMachine(
         implicitPrimary = false
         textClip = null
         textCacheText = null
-        lastComposeValid = false
     }
 
     /** Incremented every time pixels are actually uploaded to [frameBitmap]. */
@@ -827,7 +839,7 @@ class MreMachine(
             val h = screenH
             val ptr = allocGuestCanvas(w * h * 2)
             layers.add(
-                Layer(0, 0, w, h, ShortArray(w * h), 0xFFFFFFFF.toInt(), ptr, false, 255)
+                Layer(0, 0, w, h, ShortArray(w * h), 0xFFFFFFFF.toInt(), ptr, 255)
             )
             implicitPrimary = true
             activeLayer = 0
@@ -858,150 +870,174 @@ class MreMachine(
         if (guestBuf == 0) return -1
         val handle = layers.size
         layers.add(
-            Layer(x, y, w, h, ShortArray(w * h), transparent, guestBuf, canvasPixels != null, 255)
+            Layer(x, y, w, h, ShortArray(w * h), transparent, guestBuf, 255)
         )
         if (handle == 0) activeLayer = 0
         return handle
     }
 
-    private fun lendPrimaryCanvas(): Int {
-        val ptr = ensurePrimaryCanvas()
-        if (layers.isNotEmpty()) {
-            layers[0].guestBufUsed = ptr != 0
-        }
-        return ptr
-    }
+    private fun lendPrimaryCanvas(): Int = ensurePrimaryCanvas()
 
     private fun layerByHandle(handle: Int): Layer? =
         if (handle in layers.indices) layers[handle] else null
 
+    private fun markLayerDirty(layer: Layer, x: Int, y: Int) {
+        if (!layer.dirty) {
+            layer.dirty = true
+            layer.dirtyX0 = x
+            layer.dirtyY0 = y
+            layer.dirtyX1 = x + 1
+            layer.dirtyY1 = y + 1
+        } else {
+            if (x < layer.dirtyX0) layer.dirtyX0 = x
+            if (y < layer.dirtyY0) layer.dirtyY0 = y
+            if (x + 1 > layer.dirtyX1) layer.dirtyX1 = x + 1
+            if (y + 1 > layer.dirtyY1) layer.dirtyY1 = y + 1
+        }
+    }
+
+    /**
+     * Push host-drawn shadow pixels to guest RAM in bulk (native rect copy).
+     * Host draw ops deliberately avoid per-pixel guest writes: a fullscreen
+     * fill used to cost tens of thousands of JNI calls. Anything that reads
+     * the surface from guest RAM (compose, blits, get_pixel) pushes first.
+     */
+    private fun pushLayerDirty(layer: Layer) {
+        if (!layer.dirty) return
+        layer.dirty = false
+        if (layer.guestBuf == 0) return
+        val x0 = layer.dirtyX0.coerceIn(0, layer.w)
+        val y0 = layer.dirtyY0.coerceIn(0, layer.h)
+        val x1 = layer.dirtyX1.coerceIn(x0, layer.w)
+        val y1 = layer.dirtyY1.coerceIn(y0, layer.h)
+        if (x1 <= x0 || y1 <= y0) return
+        memory.pushShortsRect(
+            layer.guestBuf, layer.w, layer.buffer, layer.w, x0, y0, x1 - x0, y1 - y0
+        )
+    }
+
+    /**
+     * Refresh the host shadow from guest RAM (captures guest direct writes
+     * to its canvas). Pushes first so pending host draws are not lost.
+     */
+    private fun pullLayerPixels(layer: Layer) {
+        pushLayerDirty(layer)
+        if (layer.guestBuf == 0) return
+        memory.readShortsInto(layer.guestBuf, layer.buffer)
+    }
+
     private fun putPixel(layer: Layer, px: Int, py: Int, color: Int) {
         if (px < 0 || py < 0 || px >= layer.w || py >= layer.h) return
-        val idx = py * layer.w + px
-        layer.buffer[idx] = color.toShort()
-        if (layer.guestBufUsed && layer.guestBuf != 0) {
-            memory.write16(layer.guestBuf + idx * 2, color)
-        }
+        layer.buffer[py * layer.w + px] = color.toShort()
+        markLayerDirty(layer, px, py)
     }
 
     private fun fillLayer(layer: Layer, color: Int) {
         layer.buffer.fill(color.toShort())
-        if (layer.guestBufUsed && layer.guestBuf != 0) {
-            memory.writeShorts(layer.guestBuf, layer.buffer)
+        layer.dirty = true
+        layer.dirtyX0 = 0
+        layer.dirtyY0 = 0
+        layer.dirtyX1 = layer.w
+        layer.dirtyY1 = layer.h
+    }
+
+    private fun markLayerDirtyRect(layer: Layer, x0: Int, y0: Int, x1: Int, y1: Int) {
+        if (!layer.dirty) {
+            layer.dirty = true
+            layer.dirtyX0 = x0
+            layer.dirtyY0 = y0
+            layer.dirtyX1 = x1
+            layer.dirtyY1 = y1
+        } else {
+            if (x0 < layer.dirtyX0) layer.dirtyX0 = x0
+            if (y0 < layer.dirtyY0) layer.dirtyY0 = y0
+            if (x1 > layer.dirtyX1) layer.dirtyX1 = x1
+            if (y1 > layer.dirtyY1) layer.dirtyY1 = y1
         }
     }
 
-    private fun syncLayerPixels(layer: Layer) {
-        if (!layer.guestBufUsed || layer.guestBuf == 0) return
-        memory.readShortsInto(layer.guestBuf, layer.buffer)
+    /** Solid-fill a rect of the shadow buffer (pre-clipped to the layer). */
+    private fun fillLayerRect(layer: Layer, x0: Int, y0: Int, x1: Int, y1: Int, color: Int) {
+        val c = color.toShort()
+        var yy = y0
+        while (yy < y1) {
+            val base = yy * layer.w
+            java.util.Arrays.fill(layer.buffer, base + x0, base + x1, c)
+            yy++
+        }
+        markLayerDirtyRect(layer, x0, y0, x1, y1)
     }
 
     private var composeBuf = IntArray(0)
-    private var lastComposeHash = 0L
-    private var lastComposeValid = false
 
-    /** Read back guest-owned canvases and compose the layers onto the screen. */
+    /**
+     * Compose the selected layers onto the screen with the native engine.
+     * Host-drawn shadow pixels are pushed to guest RAM first; composition
+     * then reads guest RAM (host draws and guest direct writes alike) and
+     * reports the changed row band against the presented frame. A full
+     * flush starts from black; a partial flush (explicit handles)
+     * composites over the current frame so other layers stay visible.
+     * Transparency: a 565-range transparentColor is the key color (skipped
+     * on every layer, including the first); 0xFFFFFFFF means fully opaque.
+     */
     private fun flushGuestCanvases(handles: List<Int>?) {
         if (layers.isEmpty()) return
-        for (layer in layers) syncLayerPixels(layer)
         val selected: List<Int> = handles ?: layers.indices.toList()
-
-        // Unchanged-frame detection: FNV-style hash over everything the
-        // compose step reads (selection order included, since the first
-        // layer is drawn without transparency skipping). Identical frame
-        // => the bitmap already shows it; skip compose + upload entirely.
-        var hash = -3750763034362895579L
-        hash = (hash xor screenW.toLong()) * 1099511628211L
-        hash = (hash xor screenH.toLong()) * 1099511628211L
-        var hashOrder = 0
+        val selLayers = ArrayList<Layer>(selected.size)
         for (handle in selected) {
-            hash = (hash xor hashOrder.toLong()) * 1099511628211L
-            hashOrder++
             val layer = layers.getOrNull(handle) ?: continue
-            hash = (hash xor (layer.x.toLong() shl 32 xor (layer.y.toLong() and 0xFFFFFFFFL))) * 1099511628211L
-            hash = (hash xor (layer.w.toLong() shl 32 xor (layer.h.toLong() and 0xFFFFFFFFL))) * 1099511628211L
-            hash = (hash xor (layer.transparentColor.toLong() and 0xFFFFFFFFL)) * 1099511628211L
-            hash = (hash xor layer.alpha.toLong()) * 1099511628211L
-            val buf = layer.buffer
-            var i = 0
-            while (i < buf.size) {
-                hash = (hash xor (buf[i].toInt() and 0xFFFF).toLong()) * 1099511628211L
-                i++
-            }
+            pushLayerDirty(layer)
+            selLayers.add(layer)
         }
-        if (lastComposeValid && hash == lastComposeHash) return
-        lastComposeHash = hash
-        lastComposeValid = true
+        if (selLayers.isEmpty()) return
 
         val frameSize = screenW * screenH
         if (composeBuf.size != frameSize) composeBuf = IntArray(frameSize)
         if (pixels.size != frameSize) pixels = IntArray(frameSize) { 0xFF000000.toInt() }
-        java.util.Arrays.fill(composeBuf, 0xFF000000.toInt())
-
-        var orderIndex = 0
-        for (handle in selected) {
-            val layer = layers.getOrNull(handle)
-            if (layer == null) {
-                orderIndex++
-                continue
-            }
-            val namedKey = ul(layer.transparentColor) <= 0xFFFFL
-            val key = if (namedKey) layer.transparentColor and 0xFFFF else 0
-            val scale = layer.alpha
-            val rowStart = maxOf(0, -layer.y)
-            val rowEnd = minOf(layer.h, screenH - layer.y)
-            val colStart = maxOf(0, -layer.x)
-            val colEnd = minOf(layer.w, screenW - layer.x)
-            val buf = layer.buffer
-            var row = rowStart
-            while (row < rowEnd) {
-                val srcBase = row * layer.w
-                val dstBase = (layer.y + row) * screenW + layer.x
-                var col = colStart
-                while (col < colEnd) {
-                    val value0 = buf[srcBase + col].toInt() and 0xFFFF
-                    val transparentPx = if (namedKey) value0 == key else value0 == 0
-                    if (!(orderIndex > 0 && transparentPx)) {
-                        var value = value0
-                        if (scale != 255) {
-                            val r = (((value ushr 11) and 31) * scale / 255) shl 11
-                            val g = (((value ushr 5) and 63) * scale / 255) shl 5
-                            val b = ((value and 31) * scale / 255)
-                            value = r or g or b
-                        }
-                        composeBuf[dstBase + col] = argbFrom565(value)
-                    }
-                    col++
-                }
-                row++
-            }
-            orderIndex++
+        if (handles == null) {
+            java.util.Arrays.fill(composeBuf, 0xFF000000.toInt())
+        } else {
+            System.arraycopy(pixels, 0, composeBuf, 0, frameSize)
         }
 
-        // Copy only rows that actually changed into the present array and
-        // upload just that band to the bitmap.
-        var minRow = screenH
-        var maxRow = -1
-        var y = 0
-        while (y < screenH) {
-            val base = y * screenW
-            var x = 0
-            var differs = false
-            while (x < screenW) {
-                if (composeBuf[base + x] != pixels[base + x]) {
-                    differs = true
-                    break
-                }
-                x++
+        val n = selLayers.size
+        val xs = IntArray(n)
+        val ys = IntArray(n)
+        val ws = IntArray(n)
+        val hs = IntArray(n)
+        val addrs = IntArray(n)
+        val keys = IntArray(n)
+        val alphas = IntArray(n)
+        for (i in 0 until n) {
+            val layer = selLayers[i]
+            xs[i] = layer.x
+            ys[i] = layer.y
+            ws[i] = layer.w
+            hs[i] = layer.h
+            addrs[i] = layer.guestBuf
+            keys[i] = if (ul(layer.transparentColor) <= 0xFFFFL) {
+                layer.transparentColor and 0xFFFF
+            } else {
+                -1
             }
-            if (differs) {
-                System.arraycopy(composeBuf, base, pixels, base, screenW)
-                if (y < minRow) minRow = y
-                maxRow = y
-            }
+            alphas[i] = layer.alpha.coerceIn(1, 255)
+        }
+        val res = memory.compose(
+            composeBuf, pixels, screenW, screenH, false,
+            xs, ys, ws, hs, addrs, keys, alphas
+        )
+        // Refresh host shadows from guest RAM so subsequent host read-ops
+        // (flatten, layer-sourced blits) see guest direct writes.
+        for (layer in selLayers) pullLayerPixels(layer)
+        if (res[0] == 0) return
+        val firstRow = res[1]
+        val lastRow = res[2]
+        var y = firstRow
+        while (y <= lastRow) {
+            System.arraycopy(composeBuf, y * screenW, pixels, y * screenW, screenW)
             y++
         }
-        if (maxRow >= 0) presentPixels(minRow, maxRow)
+        presentPixels(firstRow, lastRow)
     }
 
     /** Reserve guest RAM for [header] bytes of metadata followed by [body]. */
@@ -1181,10 +1217,12 @@ class MreMachine(
         if (buffer == 0) {
             val ptr = ensurePrimaryCanvas()
             val layer = layers.firstOrNull() ?: return null
+            pushLayerDirty(layer)
             return Triple(ptr, layer.w, layer.h)
         }
         if (ul(buffer) < SURFACE_HANDLE_LIMIT.toLong()) {
             val layer = layerByHandle(buffer) ?: return null
+            pushLayerDirty(layer)
             return Triple(layer.guestBuf, layer.w, layer.h)
         }
         val image = imageSurfaceExtent(buffer)
@@ -1193,7 +1231,7 @@ class MreMachine(
             if (head != buffer && (image != null || head + VM_CANVAS_DATA_OFFSET != buffer)) {
                 continue
             }
-            layer.guestBufUsed = true
+            pushLayerDirty(layer)
             return Triple(head, layer.w, layer.h)
         }
         return image
@@ -1257,39 +1295,11 @@ class MreMachine(
             height = minOf(height, srcBounds.second - sy)
         }
         if (width <= 0 || height <= 0) return
-        val rowBytes = width * 2
-        var line = 0
-        while (line < height) {
-            val srcAddr = srcPtr + (sy + line) * srcStride * 2 + sx * 2
-            val dstAddr = dstPtr + (dy + line) * dstW * 2 + dx * 2
-            val row = memory.readBytes(srcAddr, rowBytes)
-            if (alpha == 0xFF && colorKey == null) {
-                memory.writeBytes(dstAddr, row)
-            } else {
-                val blended = memory.readBytes(dstAddr, rowBytes)
-                var i = 0
-                while (i < width) {
-                    val under = (blended[i * 2].toInt() and 0xFF) or ((blended[i * 2 + 1].toInt() and 0xFF) shl 8)
-                    val over = (row[i * 2].toInt() and 0xFF) or ((row[i * 2 + 1].toInt() and 0xFF) shl 8)
-                    if (colorKey != null && over == colorKey) {
-                        i++
-                        continue
-                    }
-                    val mix = { a: Int, b: Int, maxV: Int ->
-                        minOf((a * alpha + b * (255 - alpha)) / 255, maxV)
-                    }
-                    val r = mix((over ushr 11) and 31, (under ushr 11) and 31, 31)
-                    val g = mix((over ushr 5) and 63, (under ushr 5) and 63, 63)
-                    val b = mix(over and 31, under and 31, 31)
-                    val value = (r shl 11) or (g shl 5) or b
-                    blended[i * 2] = value.toByte()
-                    blended[i * 2 + 1] = (value ushr 8).toByte()
-                    i++
-                }
-                memory.writeBytes(dstAddr, blended)
-            }
-            line++
-        }
+        // Native blit: row copies / key skip / alpha blend in C.
+        memory.blit565(
+            dstPtr, dstW, srcPtr, srcStride, dx, dy, sx, sy, width, height,
+            colorKey?.let { it and 0xFFFF } ?: -1, alpha
+        )
     }
 
     private fun guestRect(
@@ -1327,6 +1337,23 @@ class MreMachine(
             val dx = maxOf(rr - edgeX, 0)
             val dy = maxOf(rr - edgeY, 0)
             return dx * dx + dy * dy <= rr * rr
+        }
+        if (fill && radius == 0) {
+            // Solid fill: bulk shadow fill for layers, one native call for
+            // raw guest surfaces — never a per-pixel loop.
+            val fx0 = maxOf(x, 0)
+            val fy0 = maxOf(y, 0)
+            val fx1 = minOf(x + w, surfW)
+            val fy1 = minOf(y + h, surfH)
+            if (fx1 > fx0 && fy1 > fy0) {
+                if (ownerLayer != null) {
+                    pullLayerPixels(ownerLayer)
+                    fillLayerRect(ownerLayer, fx0, fy0, fx1, fy1, color)
+                } else if (ptr != 0) {
+                    memory.fill565(ptr, surfW, fx0, fy0, fx1 - fx0, fy1 - fy0, color and 0xFFFF)
+                }
+            }
+            return
         }
         val y0 = maxOf(y, 0)
         val y1 = minOf(y + h, surfH)
@@ -1393,6 +1420,7 @@ class MreMachine(
 
     private fun ellipseOnLayer(layer: Layer, x: Int, y: Int, w: Int, h: Int, color: Int) {
         if (w <= 0 || h <= 0) return
+        pullLayerPixels(layer)
         val cx = x + w / 2.0f
         val cy = y + h / 2.0f
         val rx = w / 2.0f
@@ -1404,11 +1432,10 @@ class MreMachine(
             val span = 1.0f - dyn * dyn
             if (span >= 0f) {
                 val half = rx * kotlin.math.sqrt(span)
-                var left = ((cx - half).roundToInt()).coerceAtLeast(maxOf(x, 0))
+                val left = ((cx - half).roundToInt()).coerceAtLeast(maxOf(x, 0))
                 val right = ((cx + half).roundToInt()).coerceAtMost(minOf(x + w, layer.w))
-                while (left < right) {
-                    putPixel(layer, left, py, color)
-                    left++
+                if (right > left) {
+                    fillLayerRect(layer, left, py, right, py + 1, color)
                 }
             }
             py++
@@ -1417,6 +1444,7 @@ class MreMachine(
 
     private fun fillPolygonOnLayer(layer: Layer, points: List<Pair<Int, Int>>, color: Int) {
         if (points.size < 3) return
+        pullLayerPixels(layer)
         val top = maxOf(points.minOf { it.second }, 0)
         val bottom = minOf(points.maxOf { it.second }, layer.h - 1)
         var y = top
@@ -1434,11 +1462,10 @@ class MreMachine(
             crossings.sort()
             var i = 0
             while (i + 1 < crossings.size) {
-                var start = crossings[i].roundToInt().coerceAtLeast(0)
+                val start = crossings[i].roundToInt().coerceAtLeast(0)
                 val end = crossings[i + 1].roundToInt().coerceAtMost(layer.w)
-                while (start < end) {
-                    putPixel(layer, start, y, color)
-                    start++
+                if (end > start) {
+                    fillLayerRect(layer, start, y, end, y + 1, color)
                 }
                 i += 2
             }
@@ -1474,9 +1501,11 @@ class MreMachine(
 
     private fun flattenLayers(handles: List<Int>) {
         val active = layerByHandle(activeLayer) ?: return
+        pullLayerPixels(active)
         for (handle in handles) {
             if (handle == activeLayer) continue
             val layer = layerByHandle(handle) ?: continue
+            pullLayerPixels(layer)
             val namedKey = ul(layer.transparentColor) <= 0xFFFFL
             val key = if (namedKey) layer.transparentColor and 0xFFFF else 0
             var row = 0
@@ -1484,7 +1513,7 @@ class MreMachine(
                 var col = 0
                 while (col < layer.w) {
                     val v = layer.buffer[row * layer.w + col].toInt() and 0xFFFF
-                    val transparentPx = if (namedKey) v == key else v == 0
+                    val transparentPx = namedKey && v == key
                     if (!transparentPx) {
                         putPixel(active, layer.x - active.x + col, layer.y - active.y + row, v)
                     }
@@ -1545,21 +1574,18 @@ class MreMachine(
         val (srcPtr, sw, sh) = surfaceExtent(src) ?: Triple(src, screenW, screenH)
         val (dstPtr, dstW, dstH) = surfaceExtent(dst) ?: Triple(dst, screenW, screenH)
         if (dstPtr == 0 || srcPtr == 0 || w <= 0 || h <= 0) return
-        var row = 0
-        while (row < h) {
-            var col = 0
-            while (col < w) {
-                val sx = sw - 1 - col
-                val px = dx + col
-                val py = dy + row
-                if (sx in 0 until sw && row < sh && px in 0 until dstW && py in 0 until dstH) {
-                    val v = memory.read16(srcPtr + (row * sw + sx) * 2)
-                    memory.write16(dstPtr + (py * dstW + px) * 2, v)
-                }
-                col++
-            }
-            row++
-        }
+        // Clip to both surfaces. dst(dx+col, dy+row) <- src(row, sw-1-col).
+        val colStart = maxOf(0, -dx)
+        val rowStart = maxOf(0, -dy)
+        val colEnd = minOf(minOf(w, sw), dstW - dx)
+        val rowEnd = minOf(minOf(h, sh), dstH - dy)
+        if (colEnd <= colStart || rowEnd <= rowStart) return
+        val clipW = colEnd - colStart
+        val clipH = rowEnd - rowStart
+        memory.mirror565(
+            dstPtr, dstW, srcPtr, sw,
+            dx + colStart, dy + rowStart, sw - colEnd, rowStart, clipW, clipH
+        )
     }
 
     // ---------------- text rendering ----------------
@@ -1690,6 +1716,7 @@ class MreMachine(
             }
             return
         }
+        pullLayerPixels(layer)
         var row = 0
         while (row < h) {
             val py = y + row
@@ -2390,32 +2417,43 @@ class MreMachine(
         return (v.coerceIn(0, 100) / 100f)
     }
 
+    private fun sfxGain(): Float = (volume.coerceIn(0, 100) / 100f)
+
     private fun applyAudioGain() {
         val g = audioGain()
         try {
-            audioTrack?.setVolume(g)
+            bgmTrack?.setVolume(g)
+        } catch (e: Exception) { /* ignore */ }
+        try {
+            sfxTrack?.setVolume(sfxGain())
         } catch (e: Exception) { /* ignore */ }
         try {
             mediaPlayer?.setVolume(g, g)
         } catch (e: Exception) { /* ignore */ }
     }
 
-    private fun stopAudioTrackOnly() {
-        audioStop = true
-        try {
-            audioThread?.interrupt()
-        } catch (e: Exception) { /* ignore */ }
-        audioThread = null
-        try {
-            audioTrack?.stop()
-        } catch (e: Exception) { /* ignore */ }
-        try {
-            audioTrack?.release()
-        } catch (e: Exception) { /* ignore */ }
-        audioTrack = null
-        midiPlaying = false
-        midiPaused = false
+    private fun stopPcmChannel(bgm: Boolean) {
+        if (bgm) {
+            bgmStop = true
+            try { bgmThread?.interrupt() } catch (e: Exception) { /* ignore */ }
+            bgmThread = null
+            try { bgmTrack?.stop() } catch (e: Exception) { /* ignore */ }
+            try { bgmTrack?.release() } catch (e: Exception) { /* ignore */ }
+            bgmTrack = null
+            midiPlaying = false
+            midiPaused = false
+        } else {
+            sfxStop = true
+            try { sfxThread?.interrupt() } catch (e: Exception) { /* ignore */ }
+            sfxThread = null
+            try { sfxTrack?.stop() } catch (e: Exception) { /* ignore */ }
+            try { sfxTrack?.release() } catch (e: Exception) { /* ignore */ }
+            sfxTrack = null
+        }
     }
+
+    /** Stops the background-music PCM channel (legacy name kept for callers). */
+    private fun stopAudioTrackOnly() = stopPcmChannel(true)
 
     private fun stopMediaOnly() {
         try {
@@ -2428,15 +2466,24 @@ class MreMachine(
     }
 
     private fun stopAudio() {
-        stopAudioTrackOnly()
+        stopPcmChannel(true)
+        stopPcmChannel(false)
         stopMediaOnly()
     }
 
-    /** Play 16-bit mono PCM on a background thread (MIDI render / WAV). */
-    private fun playPcm(pcm: ByteArray, sampleRate: Int, loop: Boolean = false) {
-        stopAudioTrackOnly()
-        stopMediaOnly()
-        audioStop = false
+    /**
+     * Play 16-bit mono PCM on a background thread. [bgm] selects the music
+     * channel (MIDI render, looping WAV/music files, mixed play) or the SFX
+     * channel (one-shot effects, beeps). The channels run on independent
+     * AudioTracks so one-shot effects no longer cut off background music.
+     */
+    private fun playPcm(pcm: ByteArray, sampleRate: Int, loop: Boolean = false, bgm: Boolean = true) {
+        if (bgm) {
+            stopPcmChannel(true)
+            stopMediaOnly()
+        } else {
+            stopPcmChannel(false)
+        }
         val track = try {
             // Legacy constructor: AudioTrack.Builder needs API 26 (minSdk 21).
             @Suppress("DEPRECATION")
@@ -2452,14 +2499,20 @@ class MreMachine(
             logOnce("audiotrack", "AudioTrack gagal dibuat: ${e.message}")
             return
         }
-        audioTrack = track
+        if (bgm) {
+            bgmTrack = track
+            bgmStop = false
+        } else {
+            sfxTrack = track
+            sfxStop = false
+        }
         applyAudioGain()
         val thread = Thread({
             try {
                 track.play()
                 var offset = 0
-                while (!audioStop) {
-                    if (midiPaused) {
+                while (if (bgm) !bgmStop else !sfxStop) {
+                    if (bgm && midiPaused) {
                         try {
                             Thread.sleep(20)
                         } catch (e: InterruptedException) {
@@ -2482,9 +2535,9 @@ class MreMachine(
             } catch (e: Exception) {
                 // playback stopped externally
             }
-        }, "vxp-audio")
+        }, if (bgm) "vxp-audio-bgm" else "vxp-audio-sfx")
         thread.isDaemon = true
-        audioThread = thread
+        if (bgm) bgmThread = thread else sfxThread = thread
         thread.start()
     }
 
@@ -2514,7 +2567,7 @@ class MreMachine(
         }
     }
 
-    private fun playWavBytes(bytes: ByteArray, loop: Boolean = false): Boolean {
+    private fun playWavBytes(bytes: ByteArray, loop: Boolean = false, bgm: Boolean = true): Boolean {
         // Minimal RIFF/WAVE reader for 8/16-bit PCM.
         if (bytes.size < 44) return false
         fun tag(off: Int) = String(bytes, off, 4, Charsets.US_ASCII)
@@ -2547,19 +2600,29 @@ class MreMachine(
         val frames = dataLen / frameSize
         if (frames <= 0) return false
         val pcm = ByteArray(frames * 2)
+        val chCount = maxOf(1, channels)
+        val bytesPerSample = (bits / 8).coerceAtLeast(1)
         var i = 0
         while (i < frames) {
             val at = dataStart + i * frameSize
-            val v = when (bits) {
-                8 -> ((bytes[at].toInt() and 0xFF) - 128) shl 8
-                16 -> (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8)
-                else -> 0
+            var sum = 0
+            var ch = 0
+            while (ch < chCount) {
+                val cat = at + ch * bytesPerSample
+                sum += when (bits) {
+                    8 -> ((bytes[cat].toInt() and 0xFF) - 128) shl 8
+                    16 -> ((bytes[cat].toInt() and 0xFF) or
+                        ((bytes[cat + 1].toInt() and 0xFF) shl 8)).toShort().toInt()
+                    else -> 0
+                }
+                ch++
             }
+            val v = sum / chCount
             pcm[i * 2] = v.toByte()
             pcm[i * 2 + 1] = (v shr 8).toByte()
             i++
         }
-        playPcm(pcm, rate, loop)
+        playPcm(pcm, rate, loop, bgm)
         return true
     }
 
@@ -2855,13 +2918,11 @@ class MreMachine(
             "vm_graphic_get_blt_layer_count" -> return layers.size
             "vm_graphic_get_layer_buffer" -> {
                 val layer = layerByHandle(a0) ?: return 0
-                layer.guestBufUsed = true
                 return layer.guestBuf
             }
             "vm_graphic_get_buffer" -> {
                 val layer = layerByHandle(a0)
                 if (layer != null) {
-                    layer.guestBufUsed = true
                     return layer.guestBuf
                 }
                 return lendPrimaryCanvas()
@@ -3037,19 +3098,29 @@ class MreMachine(
                 val h = s0
                 val color = s1 and 0xFFFF
                 if (a0 != 0) {
-                    val active = layerByHandle(activeLayer)
-                    val lw = active?.w ?: screenW
-                    val lh = active?.h ?: screenH
-                    val yEnd = minOf(y + h, lh)
-                    val xEnd = minOf(x + w, lw)
-                    var yy = y
-                    while (yy < yEnd) {
-                        var xx = x
-                        while (xx < xEnd) {
-                            memory.write16(a0 + (yy * lw + xx) * 2, color)
-                            xx++
+                    val target = layers.firstOrNull { it.guestBuf == a0 }
+                    if (target != null) {
+                        // Buffer-pointer form aimed at a layer: fill the
+                        // shadow (RAM is synced in bulk at flush time).
+                        pullLayerPixels(target)
+                        val fx0 = maxOf(x, 0)
+                        val fy0 = maxOf(y, 0)
+                        val fx1 = minOf(x + w, target.w)
+                        val fy1 = minOf(y + h, target.h)
+                        if (fx1 > fx0 && fy1 > fy0) {
+                            fillLayerRect(target, fx0, fy0, fx1, fy1, color)
                         }
-                        yy++
+                    } else {
+                        val active = layerByHandle(activeLayer)
+                        val lw = active?.w ?: screenW
+                        val lh = active?.h ?: screenH
+                        val fx0 = maxOf(x, 0)
+                        val fy0 = maxOf(y, 0)
+                        val fx1 = minOf(x + w, lw)
+                        val fy1 = minOf(y + h, lh)
+                        if (fx1 > fx0 && fy1 > fy0) {
+                            memory.fill565(a0, lw, fx0, fy0, fx1 - fx0, fy1 - fy0, color)
+                        }
                     }
                 } else {
                     layerByHandle(activeLayer)?.let { layer ->
@@ -3082,16 +3153,11 @@ class MreMachine(
                 val w = a3 and 0xFFFF
                 val h = s0 and 0xFFFF
                 val color = s1 and 0xFFFF
-                var yy = y
-                val yEnd = minOf(y + h, layer.h)
-                while (yy < yEnd) {
-                    var xx = x
-                    val xEnd = minOf(x + w, layer.w)
-                    while (xx < xEnd) {
-                        putPixel(layer, xx, yy, color)
-                        xx++
-                    }
-                    yy++
+                val fx1 = minOf(x + w, layer.w)
+                val fy1 = minOf(y + h, layer.h)
+                if (fx1 > x && fy1 > y) {
+                    pullLayerPixels(layer)
+                    fillLayerRect(layer, x, y, fx1, fy1, color)
                 }
                 return 0
             }
@@ -3163,29 +3229,34 @@ class MreMachine(
                 if (a0 == 0) {
                     layerByHandle(activeLayer)?.let { ellipseOnLayer(it, x, y, w, h, color) }
                 } else {
-                    val active = layerByHandle(activeLayer)
-                    val lw = active?.w ?: screenW
-                    val lh = active?.h ?: screenH
-                    if (w > 0 && h > 0) {
-                        val cx = x + w / 2.0f
-                        val cy = y + h / 2.0f
-                        val rx = w / 2.0f
-                        val ry = h / 2.0f
-                        var py = maxOf(y, 0)
-                        val yEnd = minOf(y + h, lh)
-                        while (py < yEnd) {
-                            val dyn = (py + 0.5f - cy) / ry
-                            val span = 1.0f - dyn * dyn
-                            if (span >= 0f) {
-                                val halfSpan = rx * kotlin.math.sqrt(span)
-                                var left = ((cx - halfSpan).roundToInt()).coerceAtLeast(maxOf(x, 0))
-                                val right = ((cx + halfSpan).roundToInt()).coerceAtMost(minOf(x + w, lw))
-                                while (left < right) {
-                                    memory.write16(a0 + (py * lw + left) * 2, color)
-                                    left++
+                    val target = layers.firstOrNull { it.guestBuf == a0 }
+                    if (target != null) {
+                        pullLayerPixels(target)
+                        ellipseOnLayer(target, x, y, w, h, color)
+                    } else {
+                        val active = layerByHandle(activeLayer)
+                        val lw = active?.w ?: screenW
+                        val lh = active?.h ?: screenH
+                        if (w > 0 && h > 0) {
+                            val cx = x + w / 2.0f
+                            val cy = y + h / 2.0f
+                            val rx = w / 2.0f
+                            val ry = h / 2.0f
+                            var py = maxOf(y, 0)
+                            val yEnd = minOf(y + h, lh)
+                            while (py < yEnd) {
+                                val dyn = (py + 0.5f - cy) / ry
+                                val span = 1.0f - dyn * dyn
+                                if (span >= 0f) {
+                                    val halfSpan = rx * kotlin.math.sqrt(span)
+                                    val left = ((cx - halfSpan).roundToInt()).coerceAtLeast(maxOf(x, 0))
+                                    val right = ((cx + halfSpan).roundToInt()).coerceAtMost(minOf(x + w, lw))
+                                    if (right > left) {
+                                        memory.fill565(a0, lw, left, py, right - left, 1, color)
+                                    }
                                 }
+                                py++
                             }
-                            py++
                         }
                     }
                 }
@@ -3836,11 +3907,11 @@ class MreMachine(
             "vm_audio_get_time" -> { writeAudioElapsed(a1, a0); return 0 }
             "vm_audio_play_bytes", "vm_audio_play_bytes_no_block" -> {
                 val bytes = audioBytesFromArgs(a0, a1)
-                return if (bytes != null && sniffAudioBytes(bytes, loop = false)) 0 else -1
+                return if (bytes != null && sniffAudioBytes(bytes, loop = false, bgm = false)) 0 else -1
             }
             "vm_audio_play_file", "vm_audio_play_file_ex" -> {
                 val bytes = audioBytesFromPathAddr(a0) ?: audioBytesFromPathAddr(a1)
-                return if (bytes != null && sniffAudioBytes(bytes, loop = false)) 0 else -1
+                return if (bytes != null && sniffAudioBytes(bytes, loop = false, bgm = false)) 0 else -1
             }
             "vm_audio_play_beep" -> return if (playBeep()) 0 else -1
             "vm_audio_bytes_duration" -> {
@@ -3857,12 +3928,12 @@ class MreMachine(
             }
             "vm_midi_pause" -> {
                 midiPaused = true
-                try { audioTrack?.pause() } catch (e: Exception) { /* ignore */ }
+                try { bgmTrack?.pause() } catch (e: Exception) { /* ignore */ }
                 return 0
             }
             "vm_midi_resume" -> {
                 midiPaused = false
-                try { audioTrack?.play() } catch (e: Exception) { /* ignore */ }
+                try { bgmTrack?.play() } catch (e: Exception) { /* ignore */ }
                 return 0
             }
             "vm_midi_get_time" -> {
@@ -3999,13 +4070,13 @@ class MreMachine(
 
     private fun pauseAudio() {
         midiPaused = true
-        try { audioTrack?.pause() } catch (e: Exception) { /* ignore */ }
+        try { bgmTrack?.pause() } catch (e: Exception) { /* ignore */ }
         try { mediaPlayer?.pause() } catch (e: Exception) { /* ignore */ }
     }
 
     private fun resumeAudio() {
         midiPaused = false
-        try { audioTrack?.play() } catch (e: Exception) { /* ignore */ }
+        try { bgmTrack?.play() } catch (e: Exception) { /* ignore */ }
         try {
             if (mediaPlayer != null && mediaPlayer?.isPlaying == false) mediaPlayer?.start()
         } catch (e: Exception) { /* ignore */ }
@@ -4013,27 +4084,28 @@ class MreMachine(
 
     private fun audioIsPlaying(): Boolean {
         try {
-            if (audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) return true
+            if (bgmTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) return true
+            if (sfxTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) return true
         } catch (e: Exception) { /* ignore */ }
         try {
             if (mediaPlayer?.isPlaying == true) return true
         } catch (e: Exception) { /* ignore */ }
-        return midiPlaying && audioThread?.isAlive == true
+        return (midiPlaying && bgmThread?.isAlive == true) || sfxThread?.isAlive == true
     }
 
     /** Route audio bytes by content (RIFF WAV / SMF MIDI / compressed) to a player. */
-    private fun sniffAudioBytes(bytes: ByteArray, loop: Boolean): Boolean {
+    private fun sniffAudioBytes(bytes: ByteArray, loop: Boolean, bgm: Boolean = true): Boolean {
         if (bytes.isEmpty()) return false
         fun has(tag: String): Boolean =
             bytes.size >= tag.length && String(bytes, 0, tag.length, Charsets.US_ASCII) == tag
         return when {
-            has("RIFF") -> playWavBytes(bytes, loop)
+            has("RIFF") -> playWavBytes(bytes, loop, bgm)
             has("MThd") -> {
                 val pcm = MidiSynth.render(bytes)
                 if (pcm == null) {
                     false
                 } else {
-                    playPcm(pcm, MidiSynth.SAMPLE_RATE, loop)
+                    playPcm(pcm, MidiSynth.SAMPLE_RATE, loop, bgm)
                     true
                 }
             }
@@ -4087,7 +4159,7 @@ class MreMachine(
             pcm[i * 2 + 1] = (v shr 8).toByte()
             i++
         }
-        playPcm(pcm, rate, false)
+        playPcm(pcm, rate, false, bgm = false)
         return true
     }
 

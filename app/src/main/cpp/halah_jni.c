@@ -348,6 +348,134 @@ JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativeWriteShorts(
     free(buf);
 }
 
+/* ================= 2D surface natives ================= */
+
+JNIEXPORT jintArray JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativeCompose(
+    JNIEnv *env, jobject thiz, jlong handle,
+    jintArray argb, jintArray prev, jint sw, jint sh, jboolean full_clear,
+    jintArray xs, jintArray ys, jintArray ws, jintArray hs,
+    jintArray addrs, jintArray keys, jintArray alphas) {
+    (void)thiz;
+    Engine *eng = ENGINE_OF(handle);
+    jsize count = (*env)->GetArrayLength(env, xs);
+    ComposeLayer *layers = NULL;
+    if (count > 0) {
+        layers = (ComposeLayer *)malloc((size_t)count * sizeof(ComposeLayer));
+        jint *tmp = (jint *)malloc((size_t)count * sizeof(jint));
+        if (layers == NULL || tmp == NULL) {
+            free(layers);
+            free(tmp);
+            return NULL;
+        }
+        jintArray arrays[7];
+        arrays[0] = xs;
+        arrays[1] = ys;
+        arrays[2] = ws;
+        arrays[3] = hs;
+        arrays[4] = addrs;
+        arrays[5] = keys;
+        arrays[6] = alphas;
+        for (int a = 0; a < 7; a++) {
+            (*env)->GetIntArrayRegion(env, arrays[a], 0, count, tmp);
+            if ((*env)->ExceptionCheck(env)) {
+                free(tmp);
+                free(layers);
+                return NULL;
+            }
+            for (jsize i = 0; i < count; i++) {
+                switch (a) {
+                    case 0: layers[i].x = tmp[i]; break;
+                    case 1: layers[i].y = tmp[i]; break;
+                    case 2: layers[i].w = (uint32_t)tmp[i]; break;
+                    case 3: layers[i].h = (uint32_t)tmp[i]; break;
+                    case 4: layers[i].addr = (uint32_t)tmp[i]; break;
+                    case 5: layers[i].key = tmp[i]; break;
+                    default: layers[i].alpha = (uint32_t)tmp[i]; break;
+                }
+            }
+        }
+        free(tmp);
+    }
+
+    int32_t *argb_ptr = (int32_t *)(*env)->GetPrimitiveArrayCritical(env, argb, NULL);
+    int32_t *prev_ptr = NULL;
+    if (prev != NULL) {
+        prev_ptr = (int32_t *)(*env)->GetPrimitiveArrayCritical(env, prev, NULL);
+    }
+    uint32_t first = 0, last = 0;
+    int changed = 0;
+    if (argb_ptr != NULL) {
+        changed = engine_compose(eng, argb_ptr, prev_ptr, (uint32_t)sw, (uint32_t)sh,
+                                 full_clear == JNI_TRUE, layers, (uint32_t)count,
+                                 &first, &last);
+    }
+    if (prev != NULL && prev_ptr != NULL) {
+        (*env)->ReleasePrimitiveArrayCritical(env, prev, prev_ptr, JNI_ABORT);
+    }
+    if (argb_ptr != NULL) {
+        (*env)->ReleasePrimitiveArrayCritical(env, argb, argb_ptr, 0);
+    }
+    free(layers);
+
+    jintArray out = (*env)->NewIntArray(env, 3);
+    if (out != NULL) {
+        jint tmp[3];
+        tmp[0] = changed ? 1 : 0;
+        tmp[1] = (jint)first;
+        tmp[2] = (jint)last;
+        (*env)->SetIntArrayRegion(env, out, 0, 3, tmp);
+    }
+    return out;
+}
+
+JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativeBlit565(
+    JNIEnv *env, jobject thiz, jlong handle,
+    jint dst, jint dst_stride, jint src, jint src_stride,
+    jint dx, jint dy, jint sx, jint sy, jint w, jint h, jint key, jint alpha) {
+    (void)env;
+    (void)thiz;
+    engine_blit565(ENGINE_OF(handle), (uint32_t)dst, (uint32_t)dst_stride,
+                   (uint32_t)src, (uint32_t)src_stride,
+                   (uint32_t)dx, (uint32_t)dy, (uint32_t)sx, (uint32_t)sy,
+                   (uint32_t)w, (uint32_t)h, key, (uint32_t)alpha);
+}
+
+JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativeFill565(
+    JNIEnv *env, jobject thiz, jlong handle,
+    jint addr, jint stride, jint x, jint y, jint w, jint h, jint color) {
+    (void)env;
+    (void)thiz;
+    engine_fill565(ENGINE_OF(handle), (uint32_t)addr, (uint32_t)stride,
+                   (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
+                   (uint32_t)color);
+}
+
+JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativeMirror565(
+    JNIEnv *env, jobject thiz, jlong handle,
+    jint dst, jint dst_stride, jint src, jint src_stride,
+    jint dx, jint dy, jint sx, jint sy, jint w, jint h) {
+    (void)env;
+    (void)thiz;
+    engine_mirror565(ENGINE_OF(handle), (uint32_t)dst, (uint32_t)dst_stride,
+                     (uint32_t)src, (uint32_t)src_stride,
+                     (uint32_t)dx, (uint32_t)dy, (uint32_t)sx, (uint32_t)sy,
+                     (uint32_t)w, (uint32_t)h);
+}
+
+JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_GuestMemory_nativePushRect(
+    JNIEnv *env, jobject thiz, jlong handle,
+    jint addr, jint dst_stride, jshortArray src, jint src_stride,
+    jint x, jint y, jint w, jint h) {
+    (void)thiz;
+    int16_t *buf = (int16_t *)(*env)->GetPrimitiveArrayCritical(env, src, NULL);
+    if (buf != NULL) {
+        engine_push_shorts_rect(ENGINE_OF(handle), (uint32_t)addr,
+                                (uint32_t)dst_stride, buf, (uint32_t)src_stride,
+                                (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+        (*env)->ReleasePrimitiveArrayCritical(env, src, buf, JNI_ABORT);
+    }
+}
+
 /* ================= ArmCpu natives ================= */
 
 JNIEXPORT void JNICALL Java_com_halah_vxpemu_core_ArmCpu_nativeRegisterTrap(

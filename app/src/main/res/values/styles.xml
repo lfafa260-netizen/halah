@@ -15,13 +15,13 @@
 
     <!-- Feature-phone keypad: tonal keys, generous corner radius and height. -->
     <style name="Widget.Halah.KeypadButton" parent="Widget.Material3.Button.TonalButton">
-        <item name="cornerRadius">14dp</item>
+        <item name="cornerRadius">20dp</item>
         <item name="android:minHeight">52dp</item>
         <item name="android:textSize">16sp</item>
     </style>
 
     <style name="Widget.Halah.KeypadButton.Primary" parent="Widget.Material3.Button">
-        <item name="cornerRadius">14dp</item>
+        <item name="cornerRadius">20dp</item>
         <item name="android:minHeight">52dp</item>
         <item name="android:textSize">16sp</item>
         <item name="android:textStyle">bold</item>

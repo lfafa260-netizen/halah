@@ -277,6 +277,98 @@ static void test_api_trap(void) {
     engine_destroy(e);
 }
 
+static void test_compose(void) {
+    Engine *e = engine_create();
+    const uint32_t SW = 4, SH = 3;
+    int32_t argb[12];
+    for (int i = 0; i < 12; i++) argb[i] = (int32_t)0xFF000000u;
+    /* layer0 (opaque): red, green, blue, black / white x4 / magenta x4 */
+    uint16_t l0[12] = {0xF800, 0x07E0, 0x001F, 0x0000,
+                       0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+                       0xF81F, 0xF81F, 0xF81F, 0xF81F};
+    uint16_t l1[2] = {0xF81F, 0x0000}; /* key pixel + black pixel */
+    engine_mem_write_shorts(e, 0x10000, (const int16_t *)l0, 12);
+    engine_mem_write_shorts(e, 0x10100, (const int16_t *)l1, 2);
+    ComposeLayer layers[2] = {
+        {0, 0, 4, 3, 0x10000, -1, 255},
+        {1, 1, 2, 1, 0x10100, 0xF81F, 255},
+    };
+    uint32_t first = 99, last = 99;
+    int changed = engine_compose(e, argb, NULL, SW, SH, 1, layers, 2, &first, &last);
+    CHECK(changed == 1 && first == 0 && last == 2, "compose changed band full");
+    CHECK((uint32_t)argb[0] == 0xFFFF0000u, "compose red");
+    CHECK((uint32_t)argb[1] == 0xFF00FD00u, "compose green (6-bit expands to 253)");
+    CHECK((uint32_t)argb[2] == 0xFF0000FFu, "compose blue");
+    CHECK((uint32_t)argb[4] == 0xFFFFFDFFu, "compose white");
+    CHECK((uint32_t)argb[5] == 0xFFFFFDFFu, "compose key pixel skipped");
+    CHECK((uint32_t)argb[6] == 0xFF000000u, "compose non-key black drawn over white");
+    CHECK((uint32_t)argb[8] == 0xFFFF00FFu, "compose opaque layer draws 0xF81F as magenta");
+    /* idempotent: repaint into a fresh black buffer, compare against prev */
+    int32_t prev[12];
+    int32_t out2[12];
+    memcpy(prev, argb, sizeof(prev));
+    for (int i = 0; i < 12; i++) out2[i] = (int32_t)0xFF000000u;
+    changed = engine_compose(e, out2, prev, SW, SH, 0, layers, 2, &first, &last);
+    CHECK(changed == 0, "compose unchanged frame reports no change");
+    CHECK(memcmp(out2, prev, sizeof(prev)) == 0, "compose repaint identical");
+    /* partial flush: only layer1 over a copy of the current frame */
+    engine_mem_write16(e, 0x10100, 0x07E0);
+    int32_t out3[12];
+    memcpy(out3, argb, sizeof(out3));
+    changed = engine_compose(e, out3, prev, SW, SH, 0, &layers[1], 1, &first, &last);
+    CHECK(changed == 1 && first == 1 && last == 1, "compose partial band");
+    CHECK((uint32_t)out3[5] == 0xFF00FD00u, "compose partial writes layer1");
+    CHECK((uint32_t)out3[0] == 0xFFFF0000u, "compose partial preserves layer0");
+    /* alpha scaling: white at alpha 128 -> r5/b5 31*128/255=15 -> 0x7B, g6 63*128/255=31 -> 0x7C */
+    ComposeLayer al = {0, 0, 1, 1, 0x10010, -1, 128}; /* 0x10010 holds 0xFFFF */
+    engine_mem_write16(e, 0x10010, 0xFFFF);
+    changed = engine_compose(e, argb, NULL, SW, SH, 0, &al, 1, &first, &last);
+    CHECK(changed == 1 && (uint32_t)argb[0] == 0xFF7B7C7Bu, "compose alpha scale");
+    engine_destroy(e);
+}
+
+static void test_blit_fill_push(void) {
+    Engine *e = engine_create();
+    uint16_t src[8] = {0xFFFF, 0xF81F, 0x0000, 0x07E0, 0x1111, 0x2222, 0x3333, 0x4444};
+    engine_mem_write_shorts(e, 0x20000, (const int16_t *)src, 8);
+    engine_blit565(e, 0x20100, 4, 0x20000, 4, 0, 0, 0, 0, 4, 2, 0xF81F, 255);
+    CHECK(engine_mem_read16(e, 0x20100) == 0xFFFF, "blit raw pixel");
+    CHECK(engine_mem_read16(e, 0x20102) == 0x0000, "blit key pixel skipped");
+    CHECK(engine_mem_read16(e, 0x20106) == 0x07E0, "blit after key");
+    CHECK(engine_mem_read16(e, 0x20108) == 0x1111, "blit row1 copied");
+    CHECK(engine_mem_read16(e, 0x2010E) == 0x4444, "blit row1 end");
+    /* alpha blend: white over black at 128 -> r5=15,g6=31,b5=15 -> 565 0x7BEF */
+    engine_mem_write16(e, 0x20000, 0xFFFF);
+    engine_mem_write16(e, 0x20100, 0x0000);
+    engine_blit565(e, 0x20100, 4, 0x20000, 4, 0, 0, 0, 0, 1, 1, -1, 128);
+    CHECK(engine_mem_read16(e, 0x20100) == 0x7BEF, "blit alpha blend");
+    /* fill rect */
+    engine_fill565(e, 0x20200, 4, 1, 1, 2, 2, 0x1234);
+    CHECK(engine_mem_read16(e, 0x20200 + (1 * 4 + 1) * 2) == 0x1234, "fill inside");
+    CHECK(engine_mem_read16(e, 0x20200 + (2 * 4 + 2) * 2) == 0x1234, "fill corner");
+    CHECK(engine_mem_read16(e, 0x20200) == 0x0000, "fill outside untouched");
+    /* push shorts rect */
+    int16_t host[12];
+    for (int i = 0; i < 12; i++) host[i] = (int16_t)(1000 + i);
+    engine_push_shorts_rect(e, 0x20300, 4, host, 4, 1, 1, 2, 2);
+    CHECK(engine_mem_read16(e, 0x20300 + (1 * 4 + 1) * 2) == 1005, "push rect pixel");
+    CHECK(engine_mem_read16(e, 0x20300 + (2 * 4 + 2) * 2) == 1010, "push rect corner");
+    CHECK(engine_mem_read16(e, 0x20300) == 0, "push outside untouched");
+    /* protected word inside fill/push rects survives (guarded fallback) */
+    engine_mem_protect_word(e, 0x20200 + (1 * 4 + 1) * 2, 0xABCD);
+    engine_fill565(e, 0x20200, 4, 0, 0, 4, 3, 0x5555);
+    CHECK(engine_mem_read16(e, 0x20200 + (1 * 4 + 1) * 2) == 0xABCD, "fill respects protected word");
+    CHECK(engine_mem_read16(e, 0x20200) == 0x5555, "fill around protected word");
+    /* mirrored blit: dst(dx+i) = src(sx+w-1-i) */
+    uint16_t msrc[4] = {10, 20, 30, 40};
+    engine_mem_write_shorts(e, 0x20400, (const int16_t *)msrc, 4);
+    engine_mirror565(e, 0x20500, 4, 0x20400, 4, 0, 0, 0, 0, 4, 1);
+    CHECK(engine_mem_read16(e, 0x20500) == 40, "mirror first");
+    CHECK(engine_mem_read16(e, 0x20502) == 30, "mirror second");
+    CHECK(engine_mem_read16(e, 0x20506) == 10, "mirror last");
+    engine_destroy(e);
+}
+
 int main(void) {
     test_memory();
     test_arm_dataproc();
@@ -285,6 +377,8 @@ int main(void) {
     test_thumb();
     test_thumb_loop();
     test_api_trap();
+    test_compose();
+    test_blit_fill_push();
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
