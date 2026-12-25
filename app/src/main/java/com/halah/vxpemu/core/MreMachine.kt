@@ -4165,11 +4165,10 @@ class MreMachine(
         if (sniffAudioBytes(data, loop = false)) {
             midiPlaying = true
             midiStartAtMs = System.currentTimeMillis()
-            id
         } else {
             logOnce("midi-decode", "vm_midi_play_by_bytes: stream audio tidak dapat dimainkan (${data.size} byte)")
-            id
         }
+        return id
     }
 
     private fun mixedPlay(a0: Int, a1: Int): Int {
