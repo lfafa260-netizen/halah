@@ -11,10 +11,11 @@
 
 **MRE** (MediaTek Runtime Environment) powered thousands of games and applications on MTK feature phones — Nokia Asha and Series 30+ devices, Alcatel, Walton, Symphony, and many others. MRE apps are native ARM binaries (`.vxp` ELF files, sometimes compressed, and `.axf` executables) that call the platform through `vm_*` APIs. None of them can run on modern Android phones.
 
-**Halah** is a from-scratch, pure-Kotlin emulator for the platform: an ARM/Thumb interpreter plus a reimplementation of the MRE runtime (boot protocol, dynamic linking, graphics layers, audio, file system, and events). No native code, no external emulator cores.
+**Halah** is a from-scratch emulator for the platform: a native C ARM/Thumb interpreter and guest-memory engine (`app/src/main/cpp`) behind a thin JNI bridge, plus a Kotlin reimplementation of the MRE runtime (boot protocol, dynamic linking, graphics layers, audio, file system, and events). No external emulator cores.
 
 ## Features
 
+- **Native C execution engine** — the ARMv5TE/Thumb-1 interpreter and sparse guest RAM run in compiled C (-O3) for near-full-speed emulation; Kotlin keeps the UI, the `.vxp` loader and the `vm_*` host services. The C engine is host-testable (`app/src/main/cpp/tests/engine_test.c`) and shares no code with external emulator cores.
 - **Complete boot support** — ELF `ET_EXEC`/`ET_DYN` loading with dynamic relocations, entry-point discovery (`e_entry`, `gcc_entry`, `vm_main`), the firmware 5-word boot block, and a protected `vm_get_sym_entry` resolver slot.
 - **Every package layout** — plain ELF, the VRE 1.x flat layout (RO/RW scatter + BSS zero-fill), the Gameloft-style compressed layout (zlib-compressed RO/RW streams, raw LZMA1), and whole-stream containers (zlib, gzip, LZMA, XZ, raw deflate).
 - **Resources** — `.vm_res` directory parsing (absolute and section-relative offsets), standalone `.res` archives, and resource-name resolution from the guest's own screen-size data.
@@ -51,7 +52,7 @@ The first frame of a game can take a moment to appear while its resources load a
 
 ## Building from source
 
-Requirements: JDK 17, Android SDK Platform 35 and Build-Tools 35, Gradle 8.9.
+Requirements: JDK 17, Android SDK Platform 35 and Build-Tools 35, Android NDK 27.0.12077973, CMake 3.22.1, Gradle 8.9. The native engine in `app/src/main/cpp` builds for `armeabi-v7a`, `arm64-v8a` and `x86_64`.
 
 ```bash
 # Once, if the wrapper is missing:
