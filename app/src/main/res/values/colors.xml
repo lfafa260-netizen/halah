@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="primary">#0F766E</color>
+    <color name="primary_on">#FFFFFF</color>
     <color name="primary_dark">#115E59</color>
     <color name="secondary">#F59E0B</color>
+    <color name="danger">#DC2626</color>
+    <color name="call_green">#16A34A</color>
+    <color name="window_bg">#F6F8FA</color>
     <color name="screen_bg">#05070A</color>
-    <color name="surface">#FFFFFF</color>
+    <color name="log_bg">#0B1220</color>
+    <color name="log_text">#7DD3FC</color>
+    <color name="icon_tile_bg">#CCFBF1</color>
+    <color name="icon_tile_fg">#0F766E</color>
 </resources>

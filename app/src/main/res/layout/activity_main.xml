@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F8FAFC"
+    android:background="@color/window_bg"
     android:orientation="vertical">
 
     <com.google.android.material.appbar.MaterialToolbar
@@ -11,7 +12,9 @@
         android:layout_height="wrap_content"
         android:background="?attr/colorPrimary"
         android:title="Halah VXP"
-        android:titleTextColor="@android:color/white" />
+        android:titleTextColor="@android:color/white"
+        app:subtitle="MRE / .vxp Emulator"
+        app:subtitleTextColor="#B3FFFFFF" />
 
     <ScrollView
         android:layout_width="match_parent"
@@ -26,21 +29,22 @@
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                app:cardElevation="2dp"
                 app:cardCornerRadius="16dp"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
+                app:cardElevation="2dp"
+                app:strokeColor="?attr/colorOutlineVariant"
+                app:strokeWidth="1dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="16dp">
+                    android:padding="20dp">
 
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="Emulator MRE / .vxp"
-                        android:textColor="#0F172A"
+                        android:textColor="?attr/colorOnSurface"
                         android:textSize="22sp"
                         android:textStyle="bold" />
 
@@ -48,41 +52,51 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
+                        android:lineSpacingMultiplier="1.15"
                         android:text="Jalankan game &amp; aplikasi MediaTek MRE (.vxp / .axf) dari HP feature phone lama, langsung di Android. Pilih file .vxp, lalu mainkan dengan layar virtual + keypad di bawah ini."
-                        android:textColor="#475569"
+                        android:textColor="?attr/colorOnSurfaceVariant"
                         android:textSize="14sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnPick"
+                        style="@style/Widget.Halah.ActionButton"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="14dp"
-                        android:text="Tambah Game .vxp" />
+                        android:layout_marginTop="16dp"
+                        android:text="Tambah Game .vxp"
+                        app:icon="@drawable/ic_add"
+                        app:iconGravity="textStart" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnDemo"
-                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        style="@style/Widget.Halah.ActionButton.Tonal"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:text="Coba Demo Keypad (tanpa file)" />
+                        android:text="Coba Demo Keypad (tanpa file)"
+                        app:icon="@drawable/ic_play_arrow"
+                        app:iconGravity="textStart" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnAbout"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="match_parent"
+                        android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="Tentang Aplikasi" />
+                        android:layout_gravity="center_horizontal"
+                        android:layout_marginTop="6dp"
+                        android:text="Tentang Aplikasi"
+                        app:icon="@drawable/ic_info"
+                        app:iconGravity="textStart"
+                        app:iconPadding="6dp" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
+                android:layout_marginTop="22dp"
                 android:text="Library Game"
-                android:textColor="#0F172A"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="18sp"
                 android:textStyle="bold" />
 
@@ -91,8 +105,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
+                android:lineSpacingMultiplier="1.15"
                 android:text="Belum ada game. Ketuk “Tambah Game .vxp” lalu pilih file dari penyimpanan HP (folder Download, kartu SD, dll)."
-                android:textColor="#64748B"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="14sp" />
 
             <LinearLayout
@@ -106,16 +121,18 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                app:cardElevation="1dp"
                 app:cardCornerRadius="16dp"
-                xmlns:app="http://schemas.android.com/apk/res-auto">
+                app:cardElevation="1dp"
+                app:strokeColor="?attr/colorOutlineVariant"
+                app:strokeWidth="1dp">
 
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:lineSpacingMultiplier="1.2"
                     android:padding="16dp"
-                    android:text="Kompatibilitas (v1.2.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Audio: musik MIDI disintesis langsung, file WAV audionya asli.\n• Ini rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
-                    android:textColor="#334155"
+                    android:text="Kompatibilitas (v1.3.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Grafis: rendering jauh lebih cepat — hanya baris layar yang berubah yang diunggah ulang\n• Audio: musik MIDI disintesis langsung; WAV/MP3/AMR diputar lewat pemutar sistem; semua API audio vm_audio_* terhubung\n• Rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
+                    android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="13sp" />
             </com.google.android.material.card.MaterialCardView>
 

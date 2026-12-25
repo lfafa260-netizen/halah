@@ -66,15 +66,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.2.1.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.2.1.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.3.0.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.3.0.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.2.1
+          name: halah-vxp-emulator-v1.3.0
           path: dist/*
           if-no-files-found: error
 
@@ -82,27 +82,30 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.2.1' }}
-          name: Halah VXP Emulator v1.2.1
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.3.0' }}
+          name: Halah VXP Emulator v1.3.0
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.2.1
+            ## Halah VXP Emulator v1.3.0
 
-            Emulator ringan **MediaTek MRE (.vxp/.axf)** untuk Android dengan UI Material yang simpel.
+            A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **Baru di v1.2.1:** perbaikan kritis layar hitam — callback guest (CREATE/PAINT/keypad/timer) sekarang dijalankan sampai selesai dalam satu pengiriman event. Sebelumnya callback hanya diberi 300 ribu instruksi lalu registernya dikembalikan, sehingga PAINT pertama game yang berat (mis. Parkour: ~3 juta instruksi untuk memuat resource, mendekompresi, dan menggambar frame pertama) dibuang dan diulang dari awal terus-menerus tanpa pernah mencapai flush ke layar. Kini callback diberi anggaran 32 juta instruksi dan di-slice berulang sampai guest kembali ke IDLE.
+            **What's new in v1.3.0**
+            - **Performance:** guest memory and the renderer were rewritten for speed — games that only rendered before now play far smoother. Guest RAM uses a boxing-free page table with fast 16/32-bit accesses, canvas read-back is bulk page-direct, unchanged frames skip recomposition entirely, and only changed screen rows are uploaded.
+            - **Audio:** the complete MRE audio surface is now wired up — `vm_audio_play_bytes`, `vm_audio_play_file`, `vm_audio_mixed_*`, `vm_midi_play` by path/resource/provider, `vm_audio_play_beep`, duration queries — with content-based routing (WAV → PCM, SMF MIDI → built-in synth, MP3/AMR/OGG → system media player) and looping background music.
+            - **Interface:** redesigned keypad and screens — proper Material 3 tonal/filled buttons with icons and ripples, automatic light/dark themes, and a cleaner game library.
 
-            ### Cara pakai
-            1. Install APK ini.
-            2. Ketuk **Tambah Game .vxp**, pilih file game .vxp/.axf dari penyimpanan HP.
-            3. Ketuk game-nya di library untuk memainkannya dengan layar virtual + keypad.
+            ### How to use
+            1. Install this APK.
+            2. Tap **Add Game .vxp** and pick a .vxp/.axf file from your storage.
+            3. Tap the game in your library to play it on the virtual screen + keypad.
 
-            ### Isi release
-            - `halah-vxp-emulator-v1.2.1.apk` — APK debug-signed (bisa langsung di-install untuk testing)
-            - `checksums-sha256.txt` — checksum SHA-256
+            ### Release contents
+            - `halah-vxp-emulator-v1.3.0.apk` — debug-signed APK (installable for testing)
+            - `checksums-sha256.txt` — SHA-256 checksums
 
-            > Rilis pertama & experimental: belum semua game .vxp pasti jalan. Kalau ada game yang error/black screen, buka panel **Log Emulator** di layar game, screenshot/paste teks log-nya untuk laporan bug. File game tidak disertakan.
+            > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, open the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.2.1.apk
+            dist/halah-vxp-emulator-v1.3.0.apk
             dist/checksums-sha256.txt

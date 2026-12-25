@@ -5,9 +5,12 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:layout_marginBottom="10dp"
+    android:foreground="?attr/selectableItemBackground"
     android:focusable="true"
     app:cardCornerRadius="14dp"
-    app:cardElevation="2dp">
+    app:cardElevation="1dp"
+    app:strokeColor="?attr/colorOutlineVariant"
+    app:strokeWidth="1dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -16,16 +19,24 @@
         android:orientation="horizontal"
         android:padding="12dp">
 
-        <TextView
-            android:layout_width="44dp"
-            android:layout_height="wrap_content"
-            android:gravity="center"
-            android:text="🎮"
-            android:textSize="26sp" />
+        <FrameLayout
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/bg_icon_tile">
+
+            <ImageView
+                android:layout_width="26dp"
+                android:layout_height="26dp"
+                android:layout_gravity="center"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_play_arrow"
+                app:tint="@color/icon_tile_fg" />
+        </FrameLayout>
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -36,7 +47,7 @@
                 android:ellipsize="middle"
                 android:maxLines="2"
                 android:text="game.vxp"
-                android:textColor="#0F172A"
+                android:textColor="?attr/colorOnSurface"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -44,8 +55,9 @@
                 android:id="@+id/gameMeta"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:text="0 KB"
-                android:textColor="#64748B"
+                android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -56,16 +68,20 @@
             android:layout_height="wrap_content"
             android:minWidth="0dp"
             android:paddingHorizontal="8dp"
-            android:text="Info" />
+            android:text="Info"
+            app:icon="@drawable/ic_info"
+            app:iconGravity="textStart"
+            app:iconPadding="4dp" />
 
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btnDelete"
-            style="@style/Widget.Material3.Button.TextButton"
+            style="@style/Widget.Halah.DangerTextButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:minWidth="0dp"
             android:paddingHorizontal="8dp"
             android:text="Hapus"
-            android:textColor="#B91C1C" />
+            app:icon="@drawable/ic_delete"
+            app:iconGravity="textStart" />
     </LinearLayout>
 </com.google.android.material.card.MaterialCardView>

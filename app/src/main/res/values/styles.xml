@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Control bar (pause / reset / exit): tonal row buttons, icon-friendly. -->
+    <style name="Widget.Halah.ControlButton" parent="Widget.Material3.Button.TonalButton">
+        <item name="cornerRadius">12dp</item>
+        <item name="iconPadding">6dp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.ControlButton.Filled" parent="Widget.Material3.Button">
+        <item name="cornerRadius">12dp</item>
+        <item name="iconPadding">6dp</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <!-- Feature-phone keypad: tonal keys, generous corner radius and height. -->
+    <style name="Widget.Halah.KeypadButton" parent="Widget.Material3.Button.TonalButton">
+        <item name="cornerRadius">14dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:textSize">16sp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.KeypadButton.Primary" parent="Widget.Material3.Button">
+        <item name="cornerRadius">14dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.KeypadButton.Call" parent="Widget.Material3.Button">
+        <item name="cornerRadius">14dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="backgroundTint">@color/call_green</item>
+        <item name="iconTint">@android:color/white</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.KeypadButton.End" parent="Widget.Material3.Button">
+        <item name="cornerRadius">14dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="backgroundTint">@color/danger</item>
+        <item name="iconTint">@android:color/white</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.KeypadButton.Icon" parent="Widget.Halah.KeypadButton">
+        <item name="iconPadding">0dp</item>
+    </style>
+
+    <!-- Hero actions on the library screen. -->
+    <style name="Widget.Halah.ActionButton" parent="Widget.Material3.Button">
+        <item name="cornerRadius">14dp</item>
+        <item name="iconPadding">8dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.ActionButton.Tonal" parent="Widget.Material3.Button.TonalButton">
+        <item name="cornerRadius">14dp</item>
+        <item name="iconPadding">8dp</item>
+        <item name="android:minHeight">52dp</item>
+        <item name="insetTop">0dp</item>
+        <item name="insetBottom">0dp</item>
+    </style>
+
+    <style name="Widget.Halah.DangerTextButton" parent="Widget.Material3.Button.TextButton">
+        <item name="android:textColor">@color/danger</item>
+        <item name="iconTint">@color/danger</item>
+        <item name="iconPadding">6dp</item>
+    </style>
+</resources>

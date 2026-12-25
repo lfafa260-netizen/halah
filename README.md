@@ -1,66 +1,80 @@
 # Halah VXP Emulator
 
-Emulator ringan **MediaTek MRE (.vxp / .axf)** untuk Android, dengan UI Material yang simpel (Kotlin + Android Views, tanpa Compose).
+[![Build](https://github.com/lfafa260-netizen/halah/actions/workflows/build-apk.yml/badge.svg)](https://github.com/lfafa260-netizen/halah/actions/workflows/build-apk.yml)
+[![Latest release](https://img.shields.io/github/v/release/lfafa260-netizen/halah?label=latest%20release)](https://github.com/lfafa260-netizen/halah/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Android](https://img.shields.io/badge/Android-5.0%2B-brightgreen.svg)](#installation)
 
-Download APK-nya di tab **Releases** GitHub repository ini.
+> Run classic MediaTek MRE games (`.vxp` / `.axf`) from the feature-phone era directly on Android — with a virtual screen, a virtual keypad, synthesized MIDI music, and persistent guest storage.
 
-## Cara pakai
+## Overview
 
-1. Install APK dari halaman Releases.
-2. Di layar utama, ketuk **Tambah Game .vxp** lalu pilih file `.vxp`/`.axf` dari penyimpanan HP (Download, kartu SD, dll). File disalin ke library internal aplikasi.
-   - Atau buka file `.vxp` langsung dari file manager — aplikasi akan menambahkannya ke library.
-3. Ketuk game di library untuk memainkannya:
-   - Layar virtual 240×320 (mengikuti petunjuk nama file, misalnya `game_176x220.vxp`)
-   - Keypad HP: D-Pad, OK, LSK/RSK, `✱`, `#`, 0–9, telepon & power
-   - Tombol **Jeda**, **Ulang** (restart), **Keluar**
-   - Panel **Log Emulator** — catat panggilan `vm_*` yang belum didukung & alasan guest berhenti (berguna untuk laporan bug)
-4. Belum punya file game? Ketuk **Coba Demo Keypad** untuk mencoba keypad/layar tanpa file.
+**MRE** (MediaTek Runtime Environment) powered thousands of games and applications on MTK feature phones — Nokia Asha and Series 30+ devices, Alcatel, Walton, Symphony, and many others. MRE apps are native ARM binaries (`.vxp` ELF files, sometimes compressed, and `.axf` executables) that call the platform through `vm_*` APIs. None of them can run on modern Android phones.
 
-File game **tidak** disertakan di repo/APK ini — bawa file `.vxp` punya kamu sendiri.
+**Halah** is a from-scratch, pure-Kotlin emulator for the platform: an ARM/Thumb interpreter plus a reimplementation of the MRE runtime (boot protocol, dynamic linking, graphics layers, audio, file system, and events). No native code, no external emulator cores.
 
-## Yang diimplementasikan (v1.0.0)
+## Features
 
-- Loader paket MRE:
-  - ELF 32-bit little-endian ARM (`.vxp` reguler & `.axf`)
-  - **Layout terkompresi** (yang dipakai kebanyakan game Gameloft/dsb.): stream RO & RW terpisah — masing-masing **zlib** atau **raw LZMA1** (prefix 5-byte props+dict) — dideskripsikan descriptor 40-byte `compress_ads_elf_info` tepat sebelum tag block, direkonstruksi jadi flat image RO+RW+BSS (entry di offset 0)
-  - Stream utuh: zlib, gzip, `.lzma` (alone), raw LZMA1, XZ, raw deflate
-  - Pemetaan segmen `PT_LOAD`, relokasi dinamis ARM (ABS32/RELATIVE/GLOB_DAT/JUMP_SLOT), simbol `vm_main`, section `.init_array`
-  - Boot protocol firmware: R9=data base, boot block 5-word (`SP`, resolver, heap base/limit, stack size), publikasi resolver slot `vm_get_sym_entry` untuk image flat
-  - Deteksi resolusi layar dari nama file (`240x320`, `176x220`) **atau tag VDE10 0x10**, plus nama aplikasi & RAM minimum dari tag block
-  - Dekompresi LZMA/XZ memakai XZ for Java (`org.tukaani:xz`, lisensi publik)
-- Interpreter CPU ARMv5TE user-mode (implementasi sendiri, tanpa library/native code):
-  - ARM state: data-processing, multiply/long-multiply, load/store word/byte/halfword/signed, block transfer, branch/BL/BX/BLX, SWP
-  - Thumb-1 lengkap + subset Thumb-2 yang umum (BL/B.W wide, MOVW/MOVT, data-processing modified-immediate)
-- Runtime MRE (`vm_*` via `vm_get_sym_entry`, persis protokol aslinya: R0 pada entry point ELF):
-  - Event loop: `CREATE` saat boot, `PAINT` berkala, keypad down/up, timer callbacks
-  - Layar/layer: canvas RGB565 yang di-lock game lalu di-flush, `fill_rect`, `draw_pixel`, `draw_line`, `draw_text` (UCS-2/ANSI)
-  - File system guest: open/read/write/seek/size/delete/mkdir dll. disimpan di `files/guestfs` aplikasi — jadi save game persisten antar sesi
-  - Heap guest (`malloc/calloc/free/realloc`), `memcpy/memset` dkk., `sprintf/vsprintf`, waktu & random
-  - `vm_get_vm_tag` best-effort (tag 5 = versi SDK)
+- **Complete boot support** — ELF `ET_EXEC`/`ET_DYN` loading with dynamic relocations, entry-point discovery (`e_entry`, `gcc_entry`, `vm_main`), the firmware 5-word boot block, and a protected `vm_get_sym_entry` resolver slot.
+- **Every package layout** — plain ELF, the VRE 1.x flat layout (RO/RW scatter + BSS zero-fill), the Gameloft-style compressed layout (zlib-compressed RO/RW streams, raw LZMA1), and whole-stream containers (zlib, gzip, LZMA, XZ, raw deflate).
+- **Resources** — `.vm_res` directory parsing (absolute and section-relative offsets), standalone `.res` archives, and resource-name resolution from the guest's own screen-size data.
+- **Graphics** — guest-owned layered RGB565 canvases, pixel/line/rect drawing, blits, UCS-2/ANSI text, transparency and per-layer alpha composition. Frames are composed efficiently and only changed rows are uploaded to the screen, keeping frame rates smooth.
+- **Audio** — a built-in Standard MIDI File synthesizer, WAV decoding to PCM, and MP3/AMR/OGG/AAC playback through the system media player. The full `vm_audio_*` / `vm_midi_*` surface is implemented: play by bytes, by file path, by resource id or provider; mixed background play with looping; pause/resume/stop; beeps and duration queries.
+- **Persistent guest filesystem** — the `vm_file_*` API is backed by app storage, so save games and settings survive between sessions.
+- **Input** — a feature-phone keypad (LSK/RSK soft keys, D-pad, OK, digits, `*`, `#`, Call/End) plus pen events, delivered through the same callback protocol as the firmware.
+- **Diagnostics** — a live emulator log panel, a per-game info dialog (format, segments, RAM tag, screen hints), and a demo keypad mode that needs no game file.
+- **Interface** — Material 3 design with automatic light/dark themes.
 
-## Keterbatasan (jujur, v1.2.1)
+## Installation
 
-- **Perbaikan v1.2.1 (layar hitam):** callback guest (PAINT/keypad/timer) kini dijalankan sampai selesai dalam satu pengiriman event (anggaran 32 juta instruksi, di-slice berulang sampai guest kembali ke IDLE). Sebelumnya callback hanya diberi satu slice 300 ribu instruksi lalu registernya dikembalikan sehingga progresnya terbuang — game dengan frame pertama yang berat (mis. Parkour) mengulang inisialisasi terus-menerus dan tidak pernah mencapai flush ke layar.
-- Masih **experimental**, tapi per v1.1.0 format terkompresi **LZMA/zlib sudah didukung**. Belum semua game `.vxp` pasti bisa jalan — terutama yang memakai API grafis/audio/network tingkat lanjut atau boot protocol selain GCC-style `gcc_entry`/flat ADS.
-- **Audio belum ada** (MIDI/PCM di-stub return 0). **Network** (HTTP/socket) belum tersedia.
-- Mapping kode tombol keypad & konstanta pesan event mengikuti tebakan urutan enum SDK yang umum; kalau game tertentu tidak merespons tombol, log emulator akan menunjukkan kode apa yang terkirim — kirim info itu saat lapor bug.
-- CPU interpreter bersifat "safe subset": instruksi yang belum didukung dilewati & dicatat di log, bukan crash.
+1. Download the latest APK from [Releases](https://github.com/lfafa260-netizen/halah/releases/latest).
+2. Allow installation from unknown sources when prompted (Android 5.0 or newer required; the APK is debug-signed for testing).
+3. Install it, add a game, and play.
 
-## Build dari source
+## Usage
 
-Butuh JDK 17, Android SDK platform 35 + build-tools 35, dan Gradle 8.9.
+1. Tap **Add Game .vxp** and pick a `.vxp` or `.axf` file from your storage. The file name must keep its extension.
+2. Tap the game in your library to launch it.
+3. Play with the on-screen keypad. The buttons above the keypad pause, restart, or exit the game; the **Emulator Log** panel at the bottom shows runtime messages — copy its text when reporting a problem.
+
+The first frame of a game can take a moment to appear while its resources load and decompress. After that, rendering is real-time.
+
+### Keypad mapping
+
+| Key | Role |
+| --- | --- |
+| **LSK / RSK** | Left/right soft keys (menu / back in most games) |
+| **D-pad ▲ ▼ ◀ ▶** | Navigation / movement |
+| **OK** | Confirm / select |
+| **0–9, \*, #** | Numeric keys |
+| **Call** (green) / **End** (red) | Call / End keys, as on the original phones |
+
+## Building from source
+
+Requirements: JDK 17, Android SDK Platform 35 and Build-Tools 35, Gradle 8.9.
 
 ```bash
-gradle wrapper --gradle-version 8.9 --distribution-type bin   # sekali saja, jika belum ada gradlew
+# Once, if the wrapper is missing:
+gradle wrapper --gradle-version 8.9 --distribution-type bin
+
 ./gradlew assembleDebug
 # APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Build & publikasi APK release dilakukan otomatis oleh GitHub Actions
-(`.github/workflows/build-apk.yml`) setiap push tag `v*` atau via
-*workflow_dispatch* dengan opsi publish release.
+CI builds the APK on every push and publishes it to Releases on every `v*` tag.
 
-## Laporan bug
+## Compatibility & limitations
 
-Sertakan: nama & ukuran file `.vxp`, resolusi layar game, versi Android/HP,
-screenshot layar emulator, dan teks di panel **Log Emulator**.
+Halah is **experimental**. Many titles render and play; not every game will. Known gaps include video playback, 3D graphics, and network APIs (currently stubbed), and the CPU interpreter implements the common ARM/Thumb subset — unsupported instructions are logged and skipped rather than crashing.
+
+If a game fails or stays black, open the **Emulator Log** panel, copy the log text, and include it in a [new issue](https://github.com/lfafa260-netizen/halah/issues) together with your device model, Android version, the Halah version, and the game file name and size.
+
+## Contributing
+
+Contributions are welcome. Please open a pull request against `main` with a clear description of the change. For bug reports, use the issue template and include the emulator log — it usually pinpoints the failing API or instruction immediately.
+
+## License & credits
+
+Released under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
+
+The `.vxp` package format, compressed layouts, and boot protocol were reverse-engineered with the help of the open-source VxpEmu and MREmu projects. LZMA/XZ decompression uses [XZ for Java](https://tukaani.org/xz-java/) (public domain). Game files are **not** included in this repository or its releases; all game titles and trademarks belong to their respective owners.

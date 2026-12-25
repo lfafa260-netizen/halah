@@ -715,11 +715,22 @@ class MreMachine(
         implicitPrimary = false
         textClip = null
         textCacheText = null
+        lastComposeValid = false
     }
 
-    private fun presentPixels() {
+    /** Incremented every time pixels are actually uploaded to [frameBitmap]. */
+    @Volatile
+    var frameVersion = 0
+        private set
+
+    private fun presentPixels() = presentPixels(0, screenH - 1)
+
+    private fun presentPixels(firstRow: Int, lastRow: Int) {
+        if (lastRow < firstRow || screenW <= 0 || screenH <= 0) return
         try {
-            frameBitmap.setPixels(pixels, 0, screenW, 0, 0, screenW, screenH)
+            val rows = lastRow - firstRow + 1
+            frameBitmap.setPixels(pixels, firstRow * screenW, screenW, 0, firstRow, screenW, rows)
+            frameVersion++
         } catch (e: Exception) {
             // bitmap size changed concurrently; next present will fix it
         }
@@ -876,34 +887,57 @@ class MreMachine(
     private fun fillLayer(layer: Layer, color: Int) {
         layer.buffer.fill(color.toShort())
         if (layer.guestBufUsed && layer.guestBuf != 0) {
-            val bytes = ByteArray(layer.buffer.size * 2)
-            var i = 0
-            while (i < layer.buffer.size) {
-                val v = layer.buffer[i].toInt() and 0xFFFF
-                bytes[i * 2] = v.toByte()
-                bytes[i * 2 + 1] = (v ushr 8).toByte()
-                i++
-            }
-            memory.writeBytes(layer.guestBuf, bytes)
+            memory.writeShorts(layer.guestBuf, layer.buffer)
         }
     }
 
     private fun syncLayerPixels(layer: Layer) {
         if (!layer.guestBufUsed || layer.guestBuf == 0) return
-        val bytes = memory.readBytes(layer.guestBuf, layer.buffer.size * 2)
-        var i = 0
-        while (i < layer.buffer.size) {
-            layer.buffer[i] = ((bytes[i * 2].toInt() and 0xFF) or ((bytes[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
-            i++
-        }
+        memory.readShortsInto(layer.guestBuf, layer.buffer)
     }
+
+    private var composeBuf = IntArray(0)
+    private var lastComposeHash = 0L
+    private var lastComposeValid = false
 
     /** Read back guest-owned canvases and compose the layers onto the screen. */
     private fun flushGuestCanvases(handles: List<Int>?) {
         if (layers.isEmpty()) return
         for (layer in layers) syncLayerPixels(layer)
-        val composed = IntArray(screenW * screenH) { 0xFF000000.toInt() }
         val selected: List<Int> = handles ?: layers.indices.toList()
+
+        // Unchanged-frame detection: FNV-style hash over everything the
+        // compose step reads (selection order included, since the first
+        // layer is drawn without transparency skipping). Identical frame
+        // => the bitmap already shows it; skip compose + upload entirely.
+        var hash = -3750763034362895579L
+        hash = (hash xor screenW.toLong()) * 1099511628211L
+        hash = (hash xor screenH.toLong()) * 1099511628211L
+        var hashOrder = 0
+        for (handle in selected) {
+            hash = (hash xor hashOrder.toLong()) * 1099511628211L
+            hashOrder++
+            val layer = layers.getOrNull(handle) ?: continue
+            hash = (hash xor (layer.x.toLong() shl 32 xor (layer.y.toLong() and 0xFFFFFFFFL))) * 1099511628211L
+            hash = (hash xor (layer.w.toLong() shl 32 xor (layer.h.toLong() and 0xFFFFFFFFL))) * 1099511628211L
+            hash = (hash xor (layer.transparentColor.toLong() and 0xFFFFFFFFL)) * 1099511628211L
+            hash = (hash xor layer.alpha.toLong()) * 1099511628211L
+            val buf = layer.buffer
+            var i = 0
+            while (i < buf.size) {
+                hash = (hash xor (buf[i].toInt() and 0xFFFF).toLong()) * 1099511628211L
+                i++
+            }
+        }
+        if (lastComposeValid && hash == lastComposeHash) return
+        lastComposeHash = hash
+        lastComposeValid = true
+
+        val frameSize = screenW * screenH
+        if (composeBuf.size != frameSize) composeBuf = IntArray(frameSize)
+        if (pixels.size != frameSize) pixels = IntArray(frameSize) { 0xFF000000.toInt() }
+        java.util.Arrays.fill(composeBuf, 0xFF000000.toInt())
+
         var orderIndex = 0
         for (handle in selected) {
             val layer = layers.getOrNull(handle)
@@ -914,35 +948,60 @@ class MreMachine(
             val namedKey = ul(layer.transparentColor) <= 0xFFFFL
             val key = if (namedKey) layer.transparentColor and 0xFFFF else 0
             val scale = layer.alpha
-            var row = 0
-            while (row < layer.h) {
-                val py = layer.y + row
-                if (py in 0 until screenH) {
-                    var col = 0
-                    while (col < layer.w) {
-                        val px = layer.x + col
-                        if (px in 0 until screenW) {
-                            var value = layer.buffer[row * layer.w + col].toInt() and 0xFFFF
-                            val transparentPx = if (namedKey) value == key else value == 0
-                            if (!(orderIndex > 0 && transparentPx)) {
-                                if (scale != 255) {
-                                    val r = (((value ushr 11) and 31) * scale / 255) shl 11
-                                    val g = (((value ushr 5) and 63) * scale / 255) shl 5
-                                    val b = ((value and 31) * scale / 255)
-                                    value = r or g or b
-                                }
-                                composed[py * screenW + px] = argbFrom565(value)
-                            }
+            val rowStart = maxOf(0, -layer.y)
+            val rowEnd = minOf(layer.h, screenH - layer.y)
+            val colStart = maxOf(0, -layer.x)
+            val colEnd = minOf(layer.w, screenW - layer.x)
+            val buf = layer.buffer
+            var row = rowStart
+            while (row < rowEnd) {
+                val srcBase = row * layer.w
+                val dstBase = (layer.y + row) * screenW + layer.x
+                var col = colStart
+                while (col < colEnd) {
+                    val value0 = buf[srcBase + col].toInt() and 0xFFFF
+                    val transparentPx = if (namedKey) value0 == key else value0 == 0
+                    if (!(orderIndex > 0 && transparentPx)) {
+                        var value = value0
+                        if (scale != 255) {
+                            val r = (((value ushr 11) and 31) * scale / 255) shl 11
+                            val g = (((value ushr 5) and 63) * scale / 255) shl 5
+                            val b = ((value and 31) * scale / 255)
+                            value = r or g or b
                         }
-                        col++
+                        composeBuf[dstBase + col] = argbFrom565(value)
                     }
+                    col++
                 }
                 row++
             }
             orderIndex++
         }
-        System.arraycopy(composed, 0, pixels, 0, minOf(composed.size, pixels.size))
-        presentPixels()
+
+        // Copy only rows that actually changed into the present array and
+        // upload just that band to the bitmap.
+        var minRow = screenH
+        var maxRow = -1
+        var y = 0
+        while (y < screenH) {
+            val base = y * screenW
+            var x = 0
+            var differs = false
+            while (x < screenW) {
+                if (composeBuf[base + x] != pixels[base + x]) {
+                    differs = true
+                    break
+                }
+                x++
+            }
+            if (differs) {
+                System.arraycopy(composeBuf, base, pixels, base, screenW)
+                if (y < minRow) minRow = y
+                maxRow = y
+            }
+            y++
+        }
+        if (maxRow >= 0) presentPixels(minRow, maxRow)
     }
 
     /** Reserve guest RAM for [header] bytes of metadata followed by [body]. */
@@ -1707,17 +1766,10 @@ class MreMachine(
 
     private fun readGuestBytes(addr: Int, max: Int): ByteArray {
         if (addr == 0 || max <= 0) return ByteArray(0)
-        val out = ByteArray(max)
+        val raw = memory.readBytes(addr, max)
         var i = 0
-        while (i < max) {
-            val b = memory.read8(addr + i)
-            out[i] = b.toByte()
-            if (b == 0) {
-                return out.copyOf(i)
-            }
-            i++
-        }
-        return out
+        while (i < raw.size && raw[i] != 0.toByte()) i++
+        return if (i == raw.size) raw else raw.copyOf(i)
     }
 
     private fun writeAnsi(addr: Int, s: String) {
@@ -2381,7 +2433,7 @@ class MreMachine(
     }
 
     /** Play 16-bit mono PCM on a background thread (MIDI render / WAV). */
-    private fun playPcm(pcm: ByteArray, sampleRate: Int) {
+    private fun playPcm(pcm: ByteArray, sampleRate: Int, loop: Boolean = false) {
         stopAudioTrackOnly()
         stopMediaOnly()
         audioStop = false
@@ -2406,7 +2458,7 @@ class MreMachine(
             try {
                 track.play()
                 var offset = 0
-                while (offset < pcm.size && !audioStop) {
+                while (!audioStop) {
                     if (midiPaused) {
                         try {
                             Thread.sleep(20)
@@ -2414,6 +2466,13 @@ class MreMachine(
                             break
                         }
                         continue
+                    }
+                    if (offset >= pcm.size) {
+                        if (loop && pcm.isNotEmpty()) {
+                            offset = 0
+                        } else {
+                            break
+                        }
                     }
                     val chunk = minOf(pcm.size - offset, 8192)
                     val written = track.write(pcm, offset, chunk)
@@ -2430,7 +2489,7 @@ class MreMachine(
     }
 
     /** Play compressed audio (MP3/AMR/OGG/WAV) from bytes via MediaPlayer. */
-    private fun playMediaBytes(bytes: ByteArray): Boolean {
+    private fun playMediaBytes(bytes: ByteArray, loop: Boolean = false): Boolean {
         stopAudioTrackOnly()
         stopMediaOnly()
         return try {
@@ -2443,6 +2502,7 @@ class MreMachine(
                 if (mediaPlayer === it) mediaPlayer = null
             }
             player.prepare()
+            player.isLooping = loop
             applyAudioGain()
             player.start()
             mediaPlayer = player
@@ -2454,7 +2514,7 @@ class MreMachine(
         }
     }
 
-    private fun playWavBytes(bytes: ByteArray): Boolean {
+    private fun playWavBytes(bytes: ByteArray, loop: Boolean = false): Boolean {
         // Minimal RIFF/WAVE reader for 8/16-bit PCM.
         if (bytes.size < 44) return false
         fun tag(off: Int) = String(bytes, off, 4, Charsets.US_ASCII)
@@ -2499,7 +2559,7 @@ class MreMachine(
             pcm[i * 2 + 1] = (v shr 8).toByte()
             i++
         }
-        playPcm(pcm, rate)
+        playPcm(pcm, rate, loop)
         return true
     }
 
@@ -3729,7 +3789,11 @@ class MreMachine(
         // ---- audio ----
         when (name) {
             "vm_set_volume" -> {
-                volume = minOf(ul(a0), 100L).toInt()
+                // Titles use both conventions: a 0..100 percentage and the
+                // codec 0..6 level scale. Values <= 6 are the level scale;
+                // treating them as percents left games virtually silent.
+                val v = ul(a0)
+                volume = if (v <= 6L) (v * 100L / 6L).toInt() else minOf(v, 100L).toInt()
                 applyAudioGain()
                 return 0
             }
@@ -3760,11 +3824,33 @@ class MreMachine(
             "vm_audio_mixed_close" -> { mixedOpen = false; stopAudio(); return 0 }
             "vm_audio_mixed_stop" -> { stopAudio(); return 0 }
             "vm_audio_mixed_play" -> return mixedPlay(a0, a1)
-            "vm_midi_play_by_bytes", "vm_midi_play_by_bytes_ex" -> return midiPlayByBytes(a0, a1)
-            "vm_midi_play" -> {
-                midiIdCounter++
-                return midiIdCounter
+            "vm_audio_mixed_pause" -> { pauseAudio(); return 0 }
+            "vm_audio_mixed_resume" -> { resumeAudio(); return 0 }
+            "vm_audio_mixed_close_all" -> { mixedOpen = false; stopAudio(); return 0 }
+            "vm_audio_mixed_get_time" -> { writeAudioElapsed(a1, a0); return 0 }
+            "vm_audio_mixed_set_start_time", "vm_audio_mixed_set_speedup_mode", "vm_midi_set_type" -> return 0
+            "vm_audio_pause" -> { pauseAudio(); return 0 }
+            "vm_audio_resume" -> { resumeAudio(); return 0 }
+            "vm_audio_terminate_background_play" -> { stopAudio(); return 0 }
+            "vm_audio_is_app_playing" -> return if (audioIsPlaying()) 1 else 0
+            "vm_audio_get_time" -> { writeAudioElapsed(a1, a0); return 0 }
+            "vm_audio_play_bytes", "vm_audio_play_bytes_no_block" -> {
+                val bytes = audioBytesFromArgs(a0, a1)
+                return if (bytes != null && sniffAudioBytes(bytes, loop = false)) 0 else -1
             }
+            "vm_audio_play_file", "vm_audio_play_file_ex" -> {
+                val bytes = audioBytesFromPathAddr(a0) ?: audioBytesFromPathAddr(a1)
+                return if (bytes != null && sniffAudioBytes(bytes, loop = false)) 0 else -1
+            }
+            "vm_audio_play_beep" -> return if (playBeep()) 0 else -1
+            "vm_audio_bytes_duration" -> {
+                val bytes = audioBytesFromArgs(a0, a1)
+                val ms = if (bytes != null) audioDurationMs(bytes) else 0
+                if (isGuestPtr(a2)) memory.write32(a2, ms)
+                return ms
+            }
+            "vm_midi_play_by_bytes", "vm_midi_play_by_bytes_ex" -> return midiPlayByBytes(a0, a1)
+            "vm_midi_play", "vm_midi_play_ex" -> return midiPlayByResource(a0)
             "vm_midi_stop", "vm_midi_stop_all" -> {
                 stopAudioTrackOnly()
                 return 0
@@ -3925,57 +4011,223 @@ class MreMachine(
         } catch (e: Exception) { /* ignore */ }
     }
 
-    private fun midiPlayByBytes(a0: Int, a1: Int): Int {
-        midiIdCounter++
-        val id = midiIdCounter
-        // (data, size) per the SDK; tolerate the swapped layout some titles use.
+    private fun audioIsPlaying(): Boolean {
+        try {
+            if (audioTrack?.playState == AudioTrack.PLAYSTATE_PLAYING) return true
+        } catch (e: Exception) { /* ignore */ }
+        try {
+            if (mediaPlayer?.isPlaying == true) return true
+        } catch (e: Exception) { /* ignore */ }
+        return midiPlaying && audioThread?.isAlive == true
+    }
+
+    /** Route audio bytes by content (RIFF WAV / SMF MIDI / compressed) to a player. */
+    private fun sniffAudioBytes(bytes: ByteArray, loop: Boolean): Boolean {
+        if (bytes.isEmpty()) return false
+        fun has(tag: String): Boolean =
+            bytes.size >= tag.length && String(bytes, 0, tag.length, Charsets.US_ASCII) == tag
+        return when {
+            has("RIFF") -> playWavBytes(bytes, loop)
+            has("MThd") -> {
+                val pcm = MidiSynth.render(bytes)
+                if (pcm == null) {
+                    false
+                } else {
+                    playPcm(pcm, MidiSynth.SAMPLE_RATE, loop)
+                    true
+                }
+            }
+            else -> playMediaBytes(bytes, loop)
+        }
+    }
+
+    /** Resolve the (data, length) argument pair used by the audio APIs, in either order. */
+    private fun audioBytesFromArgs(a0: Int, a1: Int): ByteArray? {
         val (ptr, len) = when {
             isGuestPtr(a0) && ul(a1) <= MAX_GUEST_IMAGE_BYTES.toLong() -> Pair(a0, a1)
             isGuestPtr(a1) && ul(a0) <= MAX_GUEST_IMAGE_BYTES.toLong() -> Pair(a1, a0)
             else -> Pair(a0, a1)
         }
-        if (!isGuestPtr(ptr)) {
-            logOnce("midi-ptr", "vm_midi_play_by_bytes: pointer data tidak valid (0x${ptr.toString(16)})")
-            return id
-        }
+        if (!isGuestPtr(ptr)) return null
         var avail = guestRamAvailable(ptr)
-        if (len > 0) avail = minOf(avail, len)
-        if (avail <= 0) return id
-        val data = memory.readBytes(ptr, avail)
-        val pcm = MidiSynth.render(data)
-        if (pcm == null) {
-            logOnce("midi-decode", "vm_midi_play_by_bytes: stream MIDI tidak dapat dimainkan (${data.size} byte)")
+        if (avail <= 0) return null
+        val head = memory.readBytes(ptr, minOf(avail, 4))
+        val isSmf = head.size >= 4 && String(head, 0, 4, Charsets.US_ASCII) == "MThd"
+        // Some titles pass a bogus/short length for SMF streams; the chunk
+        // walk in MidiSynth tolerates trailing bytes, so read it all.
+        if (!isSmf && len > 0) avail = minOf(avail, len)
+        if (avail <= 0) return null
+        return memory.readBytes(ptr, avail)
+    }
+
+    /** Read an audio file named by a guest string: guest FS first, then embedded resources. */
+    private fun audioBytesFromPathAddr(addr: Int): ByteArray? {
+        if (addr == 0) return null
+        val path = readStringGuess(addr)
+        if (path.isEmpty() || path.length > 260 || path.any { it.code < 32 }) return null
+        vfsRead(path)?.let { return it }
+        resourcesDir.data(resourceBytes, path)?.let { return it }
+        val base = path.substringAfterLast('/').substringAfterLast('\\')
+        if (base != path) resourcesDir.data(resourceBytes, base)?.let { return it }
+        return null
+    }
+
+    private fun playBeep(): Boolean {
+        // Short 880 Hz sine; vm_audio_play_beep presets vary by title.
+        val rate = 22050
+        val frames = rate * 15 / 100
+        val pcm = ByteArray(frames * 2)
+        var i = 0
+        while (i < frames) {
+            val attack = (i.toDouble() / (rate * 0.005)).coerceAtMost(1.0)
+            val release = ((frames - i).toDouble() / (rate * 0.02)).coerceAtMost(1.0)
+            val env = minOf(attack, release).coerceIn(0.0, 1.0)
+            val v = (Math.sin(2.0 * Math.PI * 880.0 * i / rate) * 0.5 * env * Short.MAX_VALUE).toInt()
+            pcm[i * 2] = v.toByte()
+            pcm[i * 2 + 1] = (v shr 8).toByte()
+            i++
+        }
+        playPcm(pcm, rate, false)
+        return true
+    }
+
+    private fun audioDurationMs(bytes: ByteArray): Int {
+        if (bytes.isEmpty()) return 0
+        fun has(tag: String, off: Int): Boolean =
+            bytes.size >= off + tag.length && String(bytes, off, tag.length, Charsets.US_ASCII) == tag
+        if (has("RIFF", 0) && has("WAVE", 8)) {
+            var channels = 1
+            var rate = 0
+            var bits = 16
+            var dataLen = 0
+            var p = 12
+            while (p + 8 <= bytes.size) {
+                val id = String(bytes, p, 4, Charsets.US_ASCII)
+                val size = (bytes[p + 4].toInt() and 0xFF) or ((bytes[p + 5].toInt() and 0xFF) shl 8) or
+                    ((bytes[p + 6].toInt() and 0xFF) shl 16) or ((bytes[p + 7].toInt() and 0xFF) shl 24)
+                if (size < 0) break
+                if (id == "fmt " && p + 24 <= bytes.size) {
+                    channels = (bytes[p + 10].toInt() and 0xFF) or ((bytes[p + 11].toInt() and 0xFF) shl 8)
+                    rate = (bytes[p + 12].toInt() and 0xFF) or ((bytes[p + 13].toInt() and 0xFF) shl 8) or
+                        ((bytes[p + 14].toInt() and 0xFF) shl 16) or ((bytes[p + 15].toInt() and 0xFF) shl 24)
+                    bits = (bytes[p + 22].toInt() and 0xFF) or ((bytes[p + 23].toInt() and 0xFF) shl 8)
+                } else if (id == "data") {
+                    dataLen = minOf(size, bytes.size - (p + 8))
+                    break
+                }
+                p += 8 + size + (size and 1)
+            }
+            val frameSize = maxOf(1, channels) * maxOf(1, bits / 8)
+            return if (rate > 0) dataLen / frameSize * 1000 / rate else 0
+        }
+        if (has("MThd", 0)) {
+            val pcm = MidiSynth.render(bytes) ?: return 0
+            return pcm.size / 2 * 1000 / MidiSynth.SAMPLE_RATE
+        }
+        return try {
+            val tmp = File(context.cacheDir, "bg_audio.tmp")
+            tmp.writeBytes(bytes)
+            val mp = MediaPlayer()
+            try {
+                mp.setDataSource(tmp.absolutePath)
+                mp.prepare()
+                maxOf(0, mp.duration)
+            } finally {
+                try { mp.release() } catch (e: Exception) { /* ignore */ }
+            }
+        } catch (e: Exception) {
+            0
+        }
+    }
+
+    private fun audioElapsedMs(): Int =
+        if (midiPlaying) (System.currentTimeMillis() - midiStartAtMs).toInt() else 0
+
+    private fun writeAudioElapsed(vararg ptrs: Int) {
+        for (p in ptrs) {
+            if (isGuestPtr(p)) {
+                memory.write32(p, audioElapsedMs())
+                return
+            }
+        }
+    }
+
+    private fun midiPlayByBytes(a0: Int, a1: Int): Int {
+        midiIdCounter++
+        val id = midiIdCounter
+        val data = audioBytesFromArgs(a0, a1)
+        if (data == null || data.isEmpty()) {
+            logOnce("midi-ptr", "vm_midi_play_by_bytes: pointer data tidak valid (0x${a0.toString(16)})")
             return id
         }
-        midiPlaying = true
-        midiStartAtMs = System.currentTimeMillis()
-        playPcm(pcm, MidiSynth.SAMPLE_RATE)
-        return id
+        // Titles hand this API SMF MIDI, but also MP3/AMR/WAV payloads;
+        // route by content instead of assuming SMF.
+        if (sniffAudioBytes(data, loop = false)) {
+            midiPlaying = true
+            midiStartAtMs = System.currentTimeMillis()
+            id
+        } else {
+            logOnce("midi-decode", "vm_midi_play_by_bytes: stream audio tidak dapat dimainkan (${data.size} byte)")
+            id
+        }
     }
 
     private fun mixedPlay(a0: Int, a1: Int): Int {
-        // Try a guest path first, then a memory buffer (data, length).
-        val asPath = readGuestPath(a0, 260)
-        val fromFile = if (asPath.isNotEmpty()) vfsRead(asPath) else null
-        val bytes: ByteArray? = when {
-            fromFile != null -> fromFile
-            isGuestPtr(a0) -> {
-                var avail = guestRamAvailable(a0)
-                if (a1 > 0) avail = minOf(avail, a1)
-                if (avail > 0) memory.readBytes(a0, avail) else null
-            }
-            else -> null
-        }
+        // SDK layouts seen in titles: (path), (type, path), (data, length).
+        // Mixed (background) playback loops until the app stops it.
+        val bytes = audioBytesFromPathAddr(a0)
+            ?: audioBytesFromPathAddr(a1)
+            ?: audioBytesFromArgs(a0, a1)
         if (bytes == null || bytes.isEmpty()) {
             logOnce("mixed-play", "vm_audio_mixed_play: sumber audio tidak ditemukan")
             return -1
         }
-        val started = if (bytes.size >= 12 && String(bytes, 0, 4, Charsets.US_ASCII) == "RIFF") {
-            playWavBytes(bytes)
-        } else {
-            playMediaBytes(bytes)
+        mixedOpen = true
+        return if (sniffAudioBytes(bytes, loop = true)) 0 else -1
+    }
+
+    private fun midiPlayByResource(a0: Int): Int {
+        midiIdCounter++
+        val id = midiIdCounter
+        // (1) a0 may be a guest path to a music file.
+        val byPath = audioBytesFromPathAddr(a0)
+        if (byPath != null && sniffAudioBytes(byPath, loop = false)) {
+            midiPlaying = true
+            midiStartAtMs = System.currentTimeMillis()
+            return id
         }
-        return if (started) 0 else -1
+        // (2) a0 may be a numeric resource id resolved through the app's
+        // registered resource provider (same protocol as legacy blits).
+        if (resProvider != 0 && a0 in 0..1_000_000) {
+            try {
+                val (ptr, len) = legacyImageResource(a0)
+                if (isGuestPtr(ptr) && len > 0) {
+                    val avail = minOf(guestRamAvailable(ptr), len)
+                    if (avail > 0 && sniffAudioBytes(memory.readBytes(ptr, avail), loop = false)) {
+                        midiPlaying = true
+                        midiStartAtMs = System.currentTimeMillis()
+                        return id
+                    }
+                }
+            } catch (e: Exception) {
+                // provider disagrees; fall through to embedded resources
+            }
+        }
+        // (3) embedded .vm_res directory: index or numeric name.
+        val byIndex = resourcesDir.entries.getOrNull(a0)?.let { e ->
+            val end = e.offset.toLong() + e.size.toLong()
+            if (e.offset >= 0 && end <= resourceBytes.size) {
+                resourceBytes.copyOfRange(e.offset, end.toInt())
+            } else {
+                null
+            }
+        }
+        val bytes = byIndex ?: resourcesDir.data(resourceBytes, a0.toString())
+        if (bytes != null && sniffAudioBytes(bytes, loop = false)) {
+            midiPlaying = true
+            midiStartAtMs = System.currentTimeMillis()
+        }
+        return id
     }
 
     // ---------------- sprintf ----------------
