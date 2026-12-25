@@ -10,9 +10,9 @@
         android:id="@+id/toolbar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="?attr/colorPrimary"
+        android:background="@color/surface"
         android:title="Halah VXP"
-        android:titleTextColor="@android:color/white"
+        android:titleTextColor="@color/primary"
         app:subtitle="MRE / .vxp Emulator"
         app:subtitleTextColor="#B3FFFFFF" />
 
@@ -131,7 +131,7 @@
                     android:layout_height="wrap_content"
                     android:lineSpacingMultiplier="1.2"
                     android:padding="16dp"
-                    android:text="Kompatibilitas (v1.3.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Grafis: rendering jauh lebih cepat — hanya baris layar yang berubah yang diunggah ulang\n• Audio: musik MIDI disintesis langsung; WAV/MP3/AMR diputar lewat pemutar sistem; semua API audio vm_audio_* terhubung\n• Rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
+                    android:text="Kompatibilitas (v1.5.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Grafis: komposit &amp; blit 2D kini dieksekusi di kode C native — jauh lebih cepat dan bebas artefak transparansi\n• Audio: musik latar dan efek suara diputar bersamaan (dua kanal terpisah); MIDI memakai soft-clip agar tidak pecah di nada padat\n• Rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="13sp" />
             </com.google.android.material.card.MaterialCardView>

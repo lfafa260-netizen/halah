@@ -3,6 +3,7 @@ package com.halah.vxpemu.core
 import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
  * Minimal Standard MIDI File renderer: parses SMF (formats 0/1/2, PPQ and
@@ -220,7 +221,10 @@ object MidiSynth {
                             key = ev.key,
                             phase = 0.0,
                             step = freq * WAVE_SIZE / SAMPLE_RATE,
-                            peak = (ev.velocity / 127.0).coerceIn(0.05, 1.0) * 0.55
+                            // Per-voice headroom: with up to MAX_VOICES
+                            // summing through the soft clip below, peaks must
+                            // stay well under 1.0 to avoid mushy saturation.
+                            peak = (ev.velocity / 127.0).coerceIn(0.05, 1.0) * 0.38
                         )
                     )
                 } else {
@@ -244,7 +248,10 @@ object MidiSynth {
                 if (v.phase >= WAVE_SIZE) v.phase -= WAVE_SIZE
                 if (v.dead) it.remove()
             }
-            val clamped = mix.coerceIn(-1.0, 1.0)
+            // Soft-clip saturation instead of hard clipping: dense polyphony
+            // bends smoothly into the limit rather than crackling.
+            val shaped = tanh(mix * 1.7)
+            val clamped = shaped.coerceIn(-1.0, 1.0)
             pcm[i] = (clamped * Short.MAX_VALUE).toInt().toShort()
             i++
         }

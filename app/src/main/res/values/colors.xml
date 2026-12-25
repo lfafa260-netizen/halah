@@ -1,15 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Always-dark palette (J2ME Loader style): deep blue-charcoal surfaces
+     with a bright teal accent on every screen, day and night. -->
 <resources>
-    <color name="primary">#0F766E</color>
-    <color name="primary_on">#FFFFFF</color>
-    <color name="primary_dark">#115E59</color>
-    <color name="secondary">#F59E0B</color>
-    <color name="danger">#DC2626</color>
-    <color name="call_green">#16A34A</color>
-    <color name="window_bg">#F6F8FA</color>
+    <color name="primary">#34D3BE</color>
+    <color name="primary_on">#04211D</color>
+    <color name="primary_dark">#0B1220</color>
+    <color name="secondary">#FBBF24</color>
+    <color name="danger">#F87171</color>
+    <color name="call_green">#22C55E</color>
+    <color name="window_bg">#0B1220</color>
+    <color name="surface">#131C2C</color>
+    <color name="surface_variant">#1C2839</color>
+    <color name="on_surface">#E6EDF7</color>
+    <color name="on_surface_variant">#9FB2C8</color>
+    <color name="outline">#2B3A52</color>
     <color name="screen_bg">#05070A</color>
     <color name="log_bg">#0B1220</color>
     <color name="log_text">#7DD3FC</color>
-    <color name="icon_tile_bg">#CCFBF1</color>
-    <color name="icon_tile_fg">#0F766E</color>
+    <color name="icon_tile_bg">#0F3D39</color>
+    <color name="icon_tile_fg">#5EEAD4</color>
 </resources>

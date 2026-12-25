@@ -298,6 +298,324 @@ void engine_mem_clear(Engine *e) {
     e->has_protected = 0;
 }
 
+/* ================= 2D surface operations ================= */
+
+static int protected_overlaps(Engine *e, uint64_t addr, uint64_t bytes) {
+    return e->has_protected && (uint64_t)e->protected_addr >= addr &&
+           (uint64_t)e->protected_addr < addr + bytes;
+}
+
+static const uint8_t *page_ptr_read(Engine *e, uint32_t addr, uint32_t n) {
+    uint32_t off = addr & PAGE_MASK;
+    if (off + n > PAGE_SIZE) return NULL;
+    uint8_t *p = page_for_read(e, (int32_t)(addr >> 12));
+    return p != NULL ? p + off : NULL;
+}
+
+static uint8_t *page_ptr_write(Engine *e, uint32_t addr, uint32_t n) {
+    uint32_t off = addr & PAGE_MASK;
+    if (off + n > PAGE_SIZE) return NULL;
+    return page_for_write(e, (int32_t)(addr >> 12)) + off;
+}
+
+/* Guest-to-guest byte copy across pages (destination already verified not
+ * to overlap the protected word). */
+static void mem_copy_guest(Engine *e, uint32_t dst, uint32_t src, uint32_t n) {
+    while (n > 0u) {
+        uint32_t soff = src & PAGE_MASK;
+        uint32_t doff = dst & PAGE_MASK;
+        uint32_t chunk = PAGE_SIZE - (soff > doff ? soff : doff);
+        if (chunk > n) chunk = n;
+        const uint8_t *sp = page_ptr_read(e, src, chunk);
+        uint8_t *dp = page_ptr_write(e, dst, chunk);
+        if (dp != NULL) {
+            if (sp != NULL) memcpy(dp, sp, chunk);
+            else memset(dp, 0, chunk);
+        }
+        src += chunk;
+        dst += chunk;
+        n -= chunk;
+    }
+}
+
+static void fill_row16(Engine *e, uint32_t addr, uint32_t pixels, uint32_t color) {
+    while (pixels > 0u) {
+        uint32_t off = addr & PAGE_MASK;
+        uint32_t room = (PAGE_SIZE - off) / 2u;
+        uint32_t chunk = pixels < room ? pixels : room;
+        uint8_t *p = page_for_write(e, (int32_t)(addr >> 12)) + off;
+        if ((off & 1u) == 0u) {
+            uint16_t *p16 = (uint16_t *)p;
+            uint16_t c = (uint16_t)color;
+            for (uint32_t i = 0; i < chunk; i++) p16[i] = c;
+        } else {
+            uint8_t lo = (uint8_t)color;
+            uint8_t hi = (uint8_t)(color >> 8);
+            for (uint32_t i = 0; i < chunk; i++) {
+                p[i * 2u] = lo;
+                p[i * 2u + 1u] = hi;
+            }
+        }
+        addr += chunk * 2u;
+        pixels -= chunk;
+    }
+}
+
+void engine_fill565(Engine *e, uint32_t addr, uint32_t stride,
+                    uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    uint32_t color565) {
+    if (w == 0u || h == 0u || stride == 0u) return;
+    uint32_t base = addr + (y * stride + x) * 2u;
+    uint64_t span = (uint64_t)(h - 1u) * stride * 2u + (uint64_t)w * 2u;
+    if (protected_overlaps(e, base, span)) {
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t a = base + row * stride * 2u;
+            for (uint32_t col = 0; col < w; col++) {
+                engine_mem_write16(e, a + col * 2u, color565);
+            }
+        }
+        return;
+    }
+    for (uint32_t row = 0; row < h; row++) {
+        fill_row16(e, base + row * stride * 2u, w, color565);
+    }
+}
+
+void engine_push_shorts_rect(Engine *e, uint32_t addr, uint32_t dst_stride,
+                             const int16_t *src, uint32_t src_stride,
+                             uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (w == 0u || h == 0u || src == NULL) return;
+    uint32_t base = addr + (y * dst_stride + x) * 2u;
+    uint64_t span = (uint64_t)(h - 1u) * dst_stride * 2u + (uint64_t)w * 2u;
+    if (protected_overlaps(e, base, span)) {
+        for (uint32_t row = 0; row < h; row++) {
+            uint32_t a = base + row * dst_stride * 2u;
+            const int16_t *srow = src + (y + row) * src_stride + x;
+            for (uint32_t col = 0; col < w; col++) {
+                engine_mem_write16(e, a + col * 2u, (uint32_t)(uint16_t)srow[col]);
+            }
+        }
+        return;
+    }
+    for (uint32_t row = 0; row < h; row++) {
+        uint32_t dst_row = base + row * dst_stride * 2u;
+        const uint8_t *srow = (const uint8_t *)(src + (y + row) * src_stride + x);
+        uint32_t remaining = w * 2u;
+        while (remaining > 0u) {
+            uint32_t off = dst_row & PAGE_MASK;
+            uint32_t chunk = PAGE_SIZE - off;
+            if (chunk > remaining) chunk = remaining;
+            uint8_t *dp = page_ptr_write(e, dst_row, chunk);
+            if (dp != NULL) memcpy(dp, srow, chunk);
+            dst_row += chunk;
+            srow += chunk;
+            remaining -= chunk;
+        }
+    }
+}
+
+static void read_guest_into(Engine *e, uint8_t *dst, uint32_t src, uint32_t n) {
+    while (n > 0u) {
+        uint32_t off = src & PAGE_MASK;
+        uint32_t chunk = PAGE_SIZE - off;
+        if (chunk > n) chunk = n;
+        const uint8_t *sp = page_ptr_read(e, src, chunk);
+        if (sp != NULL) memcpy(dst, sp, chunk);
+        else memset(dst, 0, chunk);
+        dst += chunk;
+        src += chunk;
+        n -= chunk;
+    }
+}
+
+static void write_guest_from(Engine *e, uint32_t dst, const uint8_t *src, uint32_t n) {
+    while (n > 0u) {
+        uint32_t off = dst & PAGE_MASK;
+        uint32_t chunk = PAGE_SIZE - off;
+        if (chunk > n) chunk = n;
+        uint8_t *dp = page_ptr_write(e, dst, chunk);
+        if (dp != NULL) memcpy(dp, src, chunk);
+        dst += chunk;
+        src += chunk;
+        n -= chunk;
+    }
+}
+
+void engine_mirror565(Engine *e, uint32_t dst, uint32_t dst_stride,
+                      uint32_t src, uint32_t src_stride,
+                      uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
+                      uint32_t w, uint32_t h) {
+    if (w == 0u || h == 0u) return;
+    uint32_t dst_base = dst + (dy * dst_stride + dx) * 2u;
+    uint64_t dst_span = (uint64_t)(h - 1u) * dst_stride * 2u + (uint64_t)w * 2u;
+    if (protected_overlaps(e, dst_base, dst_span)) {
+        for (uint32_t row = 0; row < h; row++) {
+            for (uint32_t col = 0; col < w; col++) {
+                uint32_t v = engine_mem_read16(
+                    e, src + ((sy + row) * src_stride + (sx + w - 1u - col)) * 2u);
+                engine_mem_write16(e, dst_base + (row * dst_stride + col) * 2u, v);
+            }
+        }
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)w * 2u);
+    if (buf == NULL) return;
+    for (uint32_t row = 0; row < h; row++) {
+        read_guest_into(e, buf, src + ((sy + row) * src_stride + sx) * 2u, w * 2u);
+        /* reverse the 16-bit pixels in place */
+        for (uint32_t i = 0; i < w / 2u; i++) {
+            uint32_t a = i * 2u;
+            uint32_t b = (w - 1u - i) * 2u;
+            uint8_t t0 = buf[a];
+            uint8_t t1 = buf[a + 1u];
+            buf[a] = buf[b];
+            buf[a + 1u] = buf[b + 1u];
+            buf[b] = t0;
+            buf[b + 1u] = t1;
+        }
+        write_guest_from(e, dst_base + row * dst_stride * 2u, buf, w * 2u);
+    }
+    free(buf);
+}
+
+static uint32_t mix565(uint32_t a, uint32_t b, uint32_t alpha, uint32_t max_v) {
+    uint32_t v = (a * alpha + b * (255u - alpha)) / 255u;
+    return v > max_v ? max_v : v;
+}
+
+void engine_blit565(Engine *e, uint32_t dst, uint32_t dst_stride,
+                    uint32_t src, uint32_t src_stride,
+                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
+                    uint32_t w, uint32_t h, int32_t key, uint32_t alpha) {
+    if (w == 0u || h == 0u) return;
+    uint32_t dst_base = dst + (dy * dst_stride + dx) * 2u;
+    uint32_t src_base = src + (sy * src_stride + sx) * 2u;
+    uint64_t dst_span = (uint64_t)(h - 1u) * dst_stride * 2u + (uint64_t)w * 2u;
+    int guarded = protected_overlaps(e, dst_base, dst_span);
+    if (key < 0 && alpha >= 255u && !guarded) {
+        for (uint32_t row = 0; row < h; row++) {
+            mem_copy_guest(e, dst_base + row * dst_stride * 2u,
+                           src_base + row * src_stride * 2u, w * 2u);
+        }
+        return;
+    }
+    for (uint32_t row = 0; row < h; row++) {
+        uint32_t srow = src_base + row * src_stride * 2u;
+        uint32_t drow = dst_base + row * dst_stride * 2u;
+        const uint8_t *sp = page_ptr_read(e, srow, w * 2u);
+        for (uint32_t col = 0; col < w; col++) {
+            uint32_t over = sp != NULL
+                                ? ((uint32_t)sp[col * 2u] | ((uint32_t)sp[col * 2u + 1u] << 8))
+                                : engine_mem_read16(e, srow + col * 2u);
+            if (key >= 0 && (int32_t)over == key) continue;
+            uint32_t value = over;
+            if (alpha < 255u) {
+                uint32_t under = engine_mem_read16(e, drow + col * 2u);
+                uint32_t r = mix565((over >> 11) & 31u, (under >> 11) & 31u, alpha, 31u);
+                uint32_t g = mix565((over >> 5) & 63u, (under >> 5) & 63u, alpha, 63u);
+                uint32_t b = mix565(over & 31u, under & 31u, alpha, 31u);
+                value = (r << 11) | (g << 5) | b;
+            }
+            engine_mem_write16(e, drow + col * 2u, value);
+        }
+    }
+}
+
+static inline uint32_t expand565(uint32_t v, uint32_t alpha) {
+    uint32_t r5 = (v >> 11) & 31u;
+    uint32_t g6 = (v >> 5) & 63u;
+    uint32_t b5 = v & 31u;
+    if (alpha != 255u) {
+        r5 = r5 * alpha / 255u;
+        g6 = g6 * alpha / 255u;
+        b5 = b5 * alpha / 255u;
+    }
+    uint32_t r = (r5 << 3) | (r5 >> 2);
+    uint32_t g = (g6 << 2) | (g6 >> 5);
+    uint32_t b = (b5 << 3) | (b5 >> 2);
+    return 0xFF000000u | (r << 16) | (g << 8) | b;
+}
+
+int engine_compose(Engine *e, int32_t *argb, const int32_t *prev,
+                   uint32_t sw, uint32_t sh,
+                   int full_clear, const ComposeLayer *layers, uint32_t count,
+                   uint32_t *first_row, uint32_t *last_row) {
+    uint32_t first = 0xFFFFFFFFu;
+    uint32_t last = 0;
+    int changed = 0;
+    if (full_clear) {
+        for (uint32_t row = 0; row < sh; row++) {
+            uint32_t base = row * sw;
+            for (uint32_t col = 0; col < sw; col++) {
+                uint32_t idx = base + col;
+                uint32_t old = (uint32_t)argb[idx];
+                argb[idx] = (int32_t)0xFF000000u;
+                if (prev == NULL && old != 0xFF000000u) {
+                    changed = 1;
+                    if (row < first) first = row;
+                    last = row;
+                }
+            }
+        }
+    }
+    for (uint32_t li = 0; li < count; li++) {
+        const ComposeLayer *layer = &layers[li];
+        if (layer->w == 0u || layer->h == 0u || layer->addr == 0u) continue;
+        int32_t row_start = layer->y < 0 ? -layer->y : 0;
+        int32_t row_end = (int32_t)layer->h;
+        int32_t bottom = (int32_t)sh - layer->y;
+        if (row_end > bottom) row_end = bottom;
+        int32_t col_start = layer->x < 0 ? -layer->x : 0;
+        int32_t col_end = (int32_t)layer->w;
+        int32_t right = (int32_t)sw - layer->x;
+        if (col_end > right) col_end = right;
+        if (row_start >= row_end || col_start >= col_end) continue;
+        for (int32_t row = row_start; row < row_end; row++) {
+            uint32_t src_row = layer->addr +
+                               ((uint32_t)row * layer->w + (uint32_t)col_start) * 2u;
+            uint32_t cols = (uint32_t)(col_end - col_start);
+            uint32_t dst_base = (uint32_t)(layer->y + row) * sw +
+                                (uint32_t)(layer->x + col_start);
+            const uint8_t *sp = page_ptr_read(e, src_row, cols * 2u);
+            for (uint32_t col = 0; col < cols; col++) {
+                uint32_t v = sp != NULL
+                                 ? ((uint32_t)sp[col * 2u] | ((uint32_t)sp[col * 2u + 1u] << 8))
+                                 : engine_mem_read16(e, src_row + col * 2u);
+                if (layer->key >= 0 && (int32_t)v == layer->key) continue;
+                uint32_t nv = expand565(v, layer->alpha);
+                uint32_t idx = dst_base + col;
+                uint32_t against = (uint32_t)argb[idx];
+                argb[idx] = (int32_t)nv;
+                if (prev == NULL && against != nv) {
+                    changed = 1;
+                    uint32_t srow = (uint32_t)(layer->y + row);
+                    if (srow < first) first = srow;
+                    if (srow > last) last = srow;
+                }
+            }
+        }
+    }
+    if (prev != NULL) {
+        /* Final-frame comparison: intermediate writes overwritten by later
+         * layers must not count as changes. */
+        first = 0xFFFFFFFFu;
+        last = 0;
+        changed = 0;
+        for (uint32_t row = 0; row < sh; row++) {
+            if (memcmp(&argb[row * sw], &prev[row * sw], sw * sizeof(int32_t)) != 0) {
+                changed = 1;
+                if (row < first) first = row;
+                last = row;
+            }
+        }
+    }
+    if (changed) {
+        *first_row = first;
+        *last_row = last;
+    }
+    return changed;
+}
+
 /* ================= CPU helpers ================= */
 
 static uint32_t reg_read(Engine *e, int n) {
@@ -1269,6 +1587,31 @@ static void exec_arm(Engine *e, uint32_t ins) {
 
 /* ================= step / run ================= */
 
+/* Instruction fetch fast paths (in-page direct, slow path reuses the
+ * general accessors). */
+static inline uint16_t fetch16(Engine *e, uint32_t addr) {
+    uint32_t off = addr & PAGE_MASK;
+    if (off < 0xFFFu) {
+        uint8_t *p = page_for_read(e, (int32_t)(addr >> 12));
+        if (p != NULL) return (uint16_t)((uint32_t)p[off] | ((uint32_t)p[off + 1u] << 8));
+        return 0;
+    }
+    return (uint16_t)engine_mem_read16(e, addr);
+}
+
+static inline uint32_t fetch32(Engine *e, uint32_t addr) {
+    uint32_t off = addr & PAGE_MASK;
+    if (off <= 0xFFCu) {
+        uint8_t *p = page_for_read(e, (int32_t)(addr >> 12));
+        if (p != NULL) {
+            return (uint32_t)p[off] | ((uint32_t)p[off + 1u] << 8) |
+                   ((uint32_t)p[off + 2u] << 16) | ((uint32_t)p[off + 3u] << 24);
+        }
+        return 0;
+    }
+    return engine_mem_read32(e, addr);
+}
+
 static void engine_step(Engine *e) {
     e->instructions++;
     uint32_t pc = e->r[15] & ~1u;
@@ -1288,11 +1631,11 @@ static void engine_step(Engine *e) {
         return;
     }
     if (e->thumb) {
-        uint32_t ins = engine_mem_read16(e, pc);
+        uint32_t ins = fetch16(e, pc);
         int is32 = (ins & 0xF800u) == 0xE800u || (ins & 0xF800u) == 0xF000u ||
                    (ins & 0xF800u) == 0xF800u;
         if (is32) {
-            uint32_t ins2 = engine_mem_read16(e, pc + 2u);
+            uint32_t ins2 = fetch16(e, pc + 2u);
             e->r[15] = pc + 4u;
             exec_thumb2(e, ins, ins2);
         } else {
@@ -1301,7 +1644,7 @@ static void engine_step(Engine *e) {
         }
     } else {
         e->r[15] = pc + 4u;
-        exec_arm(e, engine_mem_read32(e, pc));
+        exec_arm(e, fetch32(e, pc));
     }
 }
 
