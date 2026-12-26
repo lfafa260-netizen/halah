@@ -12,8 +12,8 @@ android {
         applicationId = "com.halah.vxpemu"
         minSdk = 21
         targetSdk = 35
-        versionCode = 9
-        versionName = "1.7.0"
+        versionCode = 10
+        versionName = "1.7.1"
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
         }
@@ -23,6 +23,10 @@ android {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.22.1"
+            // Statically link the C++ runtime so libhalah_engine.so is
+            // self-contained (v1.7.0 could fail to load on devices when
+            // the shared STL was not packaged -> force close).
+            arguments += "-DANDROID_STL=c++_static"
         }
     }
 

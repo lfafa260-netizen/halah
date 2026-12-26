@@ -1916,6 +1916,11 @@ class MreMachine(
         return (oa shl 24) or (r and 0xFF) or ((g and 0xFF) shl 8) or ((b and 0xFF) shl 16)
     }
 
+    // Latched off permanently if the native MREmu blit ever fails
+    // (e.g. library/symbol problem on a device); the Kotlin loop below
+    // is the fallback and must never be skipped due to a native error.
+    private var nativeBlitOk = true
+
     private fun genericBlit(
         dstSurf: Surface, srcData: Int, srcW: Int, srcH: Int, srcFmt: Int, srcTrans: Int,
         stX: Int, stY: Int, srcX0: Int, srcY0: Int, bw: Int, bh: Int, alpha: Int
@@ -1927,14 +1932,27 @@ class MreMachine(
         val hasAlpha = ga != 255
         // MREmu's C++ master_blt (mremu/Blt.cpp) does the format
         // conversion natively; the loop below is only its fallback.
-        if (memory.blitRgba(
-                dstSurf.dataAddr, dstSurf.w, dstSurf.format, dstTrans,
-                srcData, srcW, srcFmt, srcTrans,
-                stX, stY, srcX0, srcY0, bw, bh, ga, hasAlpha
-            )
-        ) {
-            dstSurf.layer?.let { pullLayerPixels(it) }
-            return
+        // The native call is bounds-checked and fully guarded: any
+        // failure (linkage, staging, unexpected values) latches it off
+        // and falls through to the Kotlin loop instead of crashing.
+        val inBounds = stX >= 0 && stY >= 0 && srcX0 >= 0 && srcY0 >= 0 &&
+            stX + bw <= dstSurf.w && stY + bh <= dstSurf.h &&
+            srcX0 + bw <= srcW && srcY0 + bh <= srcH
+        if (nativeBlitOk && inBounds) {
+            val done = try {
+                memory.blitRgba(
+                    dstSurf.dataAddr, dstSurf.w, dstSurf.format, dstTrans,
+                    srcData, srcW, srcFmt, srcTrans,
+                    stX, stY, srcX0, srcY0, bw, bh, ga, hasAlpha
+                )
+            } catch (t: Throwable) {
+                nativeBlitOk = false
+                false
+            }
+            if (done) {
+                dstSurf.layer?.let { pullLayerPixels(it) }
+                return
+            }
         }
         var row = 0
         while (row < bh) {

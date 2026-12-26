@@ -27,6 +27,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var library: GameLibrary
 
     @Volatile private var scanning = false
+    private var crashCaptureInstalled = false
 
     // Folder import (J2ME-Loader style): pick a folder once; every game
     // inside it (recursive) is listed with its package name and icon.
@@ -49,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashCapture()
         setContentView(R.layout.activity_main)
         library = GameLibrary(this)
 
@@ -72,6 +74,7 @@ class MainActivity : AppCompatActivity() {
 
         handleViewIntent(intent)
         refreshGames()
+        showCrashLogIfAny()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -149,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val entries = try {
                 library.refreshEntries()
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 emptyList()
             }
             scanning = false
@@ -168,6 +171,7 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, R.color.icon_tile_fg)
         )
         for (entry in entries) {
+          try {
             val card = inflater.inflate(R.layout.item_game, gameList, false)
             card.findViewById<TextView>(R.id.gameName).text = entry.displayName
             val hint = VxpLoader.screenHint(entry.fileName)
@@ -222,6 +226,9 @@ class MainActivity : AppCompatActivity() {
                     .show()
             }
             gameList.addView(card)
+          } catch (t: Throwable) {
+            // Skip a single broken entry instead of crashing the library.
+          }
         }
     }
 
@@ -229,9 +236,9 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val file = try {
                 library.ensureLocalCopy(entry)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 runOnUiThread {
-                    Toast.makeText(this, "Tidak bisa membuka game: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Tidak bisa membuka game: ${t.message}", Toast.LENGTH_LONG).show()
                 }
                 return@Thread
             }
@@ -288,16 +295,63 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    // ---------- crash capture (diagnostics for native/library faults) ----------
+
+    private fun installCrashCapture() {
+        if (crashCaptureInstalled) return
+        crashCaptureInstalled = true
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val text = buildString {
+                    append("Crash thread: ${thread.name}\n")
+                    append(throwable.toString()).append('\n')
+                    append(throwable.stackTraceToString())
+                }
+                File(filesDir, "crash.log").writeText(text.take(12000))
+            } catch (ignored: Throwable) {
+            }
+            if (previous != null) {
+                previous.uncaughtException(thread, throwable)
+            } else {
+                kotlin.system.exitProcess(1)
+            }
+        }
+    }
+
+    private fun showCrashLogIfAny() {
+        val crashFile = File(filesDir, "crash.log")
+        val text = try {
+            if (crashFile.exists() && crashFile.length() > 0) crashFile.readText() else null
+        } catch (t: Throwable) {
+            null
+        } ?: return
+        try {
+            crashFile.delete()
+        } catch (t: Throwable) {
+        }
+        gameList.post {
+            try {
+                AlertDialog.Builder(this, com.google.android.material.R.style.ThemeOverlay_Material3_Dialog)
+                    .setTitle("Crash sebelumnya")
+                    .setMessage(text.take(4000))
+                    .setPositiveButton("Tutup", null)
+                    .show()
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
     private fun showInfo(entry: GameEntry) {
         Thread {
             val file = try {
                 library.ensureLocalCopy(entry)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 null
             }
             val info = try {
                 if (file != null) VxpLoader.inspect(file.readBytes(), entry.fileName) else null
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 null
             }
             runOnUiThread {
