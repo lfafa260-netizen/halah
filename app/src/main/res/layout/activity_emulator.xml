@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:background="@color/window_bg"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="8dp">
 
     <TextView
         android:id="@+id/gameTitle"
@@ -22,7 +22,7 @@
         android:id="@+id/statusText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="8dp"
+        android:layout_marginBottom="4dp"
         android:text="Memulai…"
         android:textColor="?attr/colorPrimary"
         android:textSize="12sp" />
@@ -31,7 +31,7 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:minHeight="180dp"
+        android:minHeight="120dp"
         app:cardCornerRadius="16dp"
         app:cardElevation="3dp"
         app:strokeColor="?attr/colorOutlineVariant"
@@ -54,7 +54,7 @@
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal">
 
         <com.google.android.material.button.MaterialButton
@@ -96,7 +96,7 @@
     <com.google.android.material.card.MaterialCardView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         app:cardCornerRadius="16dp"
         app:cardElevation="1dp"
         app:strokeColor="?attr/colorOutlineVariant"
@@ -110,7 +110,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -147,7 +147,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -184,7 +184,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="52dp"
+                android:layout_height="48dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -221,7 +221,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="50dp"
+                android:layout_height="44dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -254,7 +254,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="50dp"
+                android:layout_height="44dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -287,7 +287,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="50dp"
+                android:layout_height="44dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -320,7 +320,7 @@
 
             <LinearLayout
                 android:layout_width="match_parent"
-                android:layout_height="50dp"
+                android:layout_height="44dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -359,18 +359,22 @@
     </com.google.android.material.card.MaterialCardView>
 
     <TextView
+        android:id="@+id/logLabel"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
+        android:layout_marginTop="8dp"
         android:text="Log Emulator"
+        android:visibility="gone"
         android:textColor="?attr/colorOnSurface"
         android:textSize="13sp"
         android:textStyle="bold" />
 
     <com.google.android.material.card.MaterialCardView
+        android:id="@+id/logCard"
         android:layout_width="match_parent"
         android:layout_height="92dp"
         android:layout_marginTop="4dp"
+        android:visibility="gone"
         app:cardBackgroundColor="@color/log_bg"
         app:cardCornerRadius="12dp"
         app:cardElevation="0dp">

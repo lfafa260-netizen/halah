@@ -14,7 +14,7 @@
         android:title="Halah VXP"
         android:titleTextColor="@color/primary"
         app:subtitle="MRE / .vxp Emulator"
-        app:subtitleTextColor="#B3FFFFFF" />
+        app:subtitleTextColor="?attr/colorOnSurfaceVariant" />
 
     <ScrollView
         android:layout_width="match_parent"
