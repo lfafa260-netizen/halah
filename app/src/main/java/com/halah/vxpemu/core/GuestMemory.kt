@@ -120,6 +120,29 @@ class GuestMemory {
         x: Int, y: Int, w: Int, h: Int
     )
 
+    /**
+     * Format-converting blit backed by the vendored MREmu C++ core
+     * (mremu/Blt.cpp master_blt). Returns false when the request cannot be
+     * staged, so callers fall back to the Kotlin loop.
+     */
+    fun blitRgba(
+        dst: Int, dstStride: Int, dstFmt: Int, dstTrans: Int,
+        src: Int, srcStride: Int, srcFmt: Int, srcTrans: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int,
+        alpha: Int, hasAlpha: Boolean
+    ): Boolean = nativeBltRgba(
+        handle, dst, dstStride, dstFmt, dstTrans,
+        src, srcStride, srcFmt, srcTrans,
+        dx, dy, sx, sy, w, h, alpha, if (hasAlpha) 1 else 0
+    )
+
+    private external fun nativeBltRgba(
+        handle: Long, dst: Int, dstStride: Int, dstFmt: Int, dstTrans: Int,
+        src: Int, srcStride: Int, srcFmt: Int, srcTrans: Int,
+        dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int,
+        alpha: Int, hasAlpha: Int
+    ): Boolean
+
     private external fun nativeMirror565(
         handle: Long, dst: Int, dstStride: Int, src: Int, srcStride: Int,
         dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int

@@ -53,7 +53,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="6dp"
                         android:lineSpacingMultiplier="1.15"
-                        android:text="Jalankan game &amp; aplikasi MediaTek MRE (.vxp / .axf) dari HP feature phone lama, langsung di Android. Pilih file .vxp, lalu mainkan dengan layar virtual + keypad di bawah ini."
+                        android:text="Jalankan game &amp; aplikasi MediaTek MRE (.vxp / .axf) dari HP feature phone lama, langsung di Android. Pilih folder berisi game-game itu — semua game di dalamnya (termasuk subfolder) langsung tampil beserta icon-nya, seperti di J2ME Loader."
                         android:textColor="?attr/colorOnSurfaceVariant"
                         android:textSize="14sp" />
 
@@ -63,8 +63,18 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="16dp"
-                        android:text="Tambah Game .vxp"
-                        app:icon="@drawable/ic_add"
+                        android:text="Import Folder Game"
+                        app:icon="@drawable/ic_folder"
+                        app:iconGravity="textStart" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnFolders"
+                        style="@style/Widget.Halah.ActionButton.Tonal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:text="Kelola Folder Game"
+                        app:icon="@drawable/ic_folder"
                         app:iconGravity="textStart" />
 
                     <com.google.android.material.button.MaterialButton
@@ -106,7 +116,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
                 android:lineSpacingMultiplier="1.15"
-                android:text="Belum ada game. Ketuk “Tambah Game .vxp” lalu pilih file dari penyimpanan HP (folder Download, kartu SD, dll)."
+                android:text="Belum ada game. Ketuk “Import Folder Game” lalu pilih folder dari penyimpanan HP yang berisi file .vxp/.axf (folder Download, kartu SD, dll) — semua game di dalamnya otomatis tampil di sini beserta icon-nya."
                 android:textColor="?attr/colorOnSurfaceVariant"
                 android:textSize="14sp" />
 
@@ -131,7 +141,7 @@
                     android:layout_height="wrap_content"
                     android:lineSpacingMultiplier="1.2"
                     android:padding="16dp"
-                    android:text="Kompatibilitas (v1.5.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Grafis: komposit &amp; blit 2D kini dieksekusi di kode C native — jauh lebih cepat dan bebas artefak transparansi\n• Audio: musik latar dan efek suara diputar bersamaan (dua kanal terpisah); MIDI memakai soft-clip agar tidak pecah di nada padat\n• Rilis experimental — tidak semua game pasti jalan. Kalau game error, kirim screenshot + teks di panel Log emulator untuk laporan bug.\n• File game tidak disertakan di APK ini."
+                    android:text="Kompatibilitas (v1.7.0)\n• Format: ELF .vxp/.axf (ET_EXEC/ET_DYN + relokasi dinamis), layout VRE 1.x, layout terkompresi zlib &amp; raw LZMA1, stream LZMA/XZ/deflate\n• Resolusi layar dari nama file (misal game_240x320.vxp) atau tag VDE10 (default 240×320)\n• Grafis: inti blit/canvas C++ dari MREmu (master_blt) untuk semua format warna; komposit &amp; blit 565 di C native — jauh lebih cepat dan bebas artefak\n• Audio: musik latar dan efek suara diputar bersamaan (dua kanal terpisah); MIDI memakai soft-clip agar tidak pecah di nada padat\n• Rilis experimental — tidak semua game pasti jalan. Kalau game error, pause game untuk menampilkan panel Log, lalu kirim screenshot + teks log untuk laporan bug.\n• File game tidak disertakan di APK ini."
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:textSize="13sp" />
             </com.google.android.material.card.MaterialCardView>

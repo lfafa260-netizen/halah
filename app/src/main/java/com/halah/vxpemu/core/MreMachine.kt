@@ -1925,6 +1925,17 @@ class MreMachine(
         val dstTrans = if (dstSurf.transFlag) dstSurf.transColor else -1
         val ga = alpha.coerceIn(0, 255)
         val hasAlpha = ga != 255
+        // MREmu's C++ master_blt (mremu/Blt.cpp) does the format
+        // conversion natively; the loop below is only its fallback.
+        if (memory.blitRgba(
+                dstSurf.dataAddr, dstSurf.w, dstSurf.format, dstTrans,
+                srcData, srcW, srcFmt, srcTrans,
+                stX, stY, srcX0, srcY0, bw, bh, ga, hasAlpha
+            )
+        ) {
+            dstSurf.layer?.let { pullLayerPixels(it) }
+            return
+        }
         var row = 0
         while (row < bh) {
             val srcRowAddr = srcData + ((srcY0 + row) * srcW + srcX0) * sbpp

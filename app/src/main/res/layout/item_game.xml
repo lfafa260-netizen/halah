@@ -25,10 +25,12 @@
             android:background="@drawable/bg_icon_tile">
 
             <ImageView
-                android:layout_width="26dp"
-                android:layout_height="26dp"
+                android:id="@+id/gameIcon"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
+                android:scaleType="centerCrop"
                 android:src="@drawable/ic_play_arrow"
                 app:tint="@color/icon_tile_fg" />
         </FrameLayout>

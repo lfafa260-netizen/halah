@@ -1,16 +1,20 @@
 package com.halah.vxpemu
 
 import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.LayoutInflater
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.halah.vxpemu.core.VxpLoader
 import java.io.File
@@ -20,29 +24,42 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var gameList: LinearLayout
     private lateinit var emptyText: TextView
+    private lateinit var library: GameLibrary
 
-    private val pickGame =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    @Volatile private var scanning = false
+
+    // Folder import (J2ME-Loader style): pick a folder once; every game
+    // inside it (recursive) is listed with its package name and icon.
+    private val pickFolder =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             if (uri != null) {
                 try {
-                    val file = copyUriToLibrary(uri)
-                    Toast.makeText(this, "Ditambahkan: ${file.name}", Toast.LENGTH_SHORT).show()
-                    refreshGames()
+                    contentResolver.takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
                 } catch (e: Exception) {
-                    Toast.makeText(this, "Gagal menambahkan game: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Tidak bisa menyimpan izin folder: ${e.message}", Toast.LENGTH_LONG).show()
+                    return@registerForActivityResult
                 }
+                library.addFolder(uri.toString())
+                Toast.makeText(this, "Memindai folder…", Toast.LENGTH_SHORT).show()
+                refreshGames()
             }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        library = GameLibrary(this)
 
         gameList = findViewById(R.id.gameList)
         emptyText = findViewById(R.id.emptyText)
 
         findViewById<MaterialButton>(R.id.btnPick).setOnClickListener {
-            pickGame.launch(arrayOf("*/*"))
+            pickFolder.launch(null)
+        }
+        findViewById<MaterialButton>(R.id.btnFolders).setOnClickListener {
+            showFoldersDialog()
         }
         findViewById<MaterialButton>(R.id.btnDemo).setOnClickListener {
             val intent = Intent(this, EmulatorActivity::class.java)
@@ -80,12 +97,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun gamesDir(): File {
-        val dir = File(filesDir, "games")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
-    }
-
     private fun copyUriToLibrary(uri: Uri): File {
         var displayName = queryDisplayName(uri) ?: uri.lastPathSegment ?: "game.vxp"
         displayName = displayName.substringAfterLast('/').substringAfterLast('\\')
@@ -95,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         if (!lower.endsWith(".vxp") && !lower.endsWith(".axf")) {
             displayName += ".vxp"
         }
-        val dir = gamesDir()
+        val dir = library.gamesDir()
         var target = File(dir, displayName)
         var counter = 1
         while (target.exists()) {
@@ -130,40 +141,82 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ---------------- library UI ----------------
+
     private fun refreshGames() {
-        if (!::gameList.isInitialized) return
+        if (!::gameList.isInitialized || scanning) return
+        scanning = true
+        Thread {
+            val entries = try {
+                library.refreshEntries()
+            } catch (e: Exception) {
+                emptyList()
+            }
+            scanning = false
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) renderGames(entries)
+            }
+        }.start()
+    }
+
+    private fun renderGames(entries: List<GameEntry>) {
         gameList.removeAllViews()
-        val files = gamesDir().listFiles()
-            ?.filter { it.isFile && (it.name.endsWith(".vxp", true) || it.name.endsWith(".axf", true)) }
-            ?.sortedBy { it.name.lowercase() }
-            ?: emptyList()
-        emptyText.visibility = if (files.isEmpty()) TextView.VISIBLE else TextView.GONE
+        emptyText.visibility = if (entries.isEmpty()) TextView.VISIBLE else TextView.GONE
 
         val inflater = LayoutInflater.from(this)
-        for (file in files) {
+        val tileTint = ColorStateList.valueOf(
+            ContextCompat.getColor(this, R.color.icon_tile_fg)
+        )
+        for (entry in entries) {
             val card = inflater.inflate(R.layout.item_game, gameList, false)
-            card.findViewById<TextView>(R.id.gameName).text = file.name
-            val hint = VxpLoader.screenHint(file.name)
+            card.findViewById<TextView>(R.id.gameName).text = entry.displayName
+            val hint = VxpLoader.screenHint(entry.fileName)
             card.findViewById<TextView>(R.id.gameMeta).text =
-                "${VxpLoader.formatSize(file.length().toInt())}" +
+                "${VxpLoader.formatSize(entry.size.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())}" +
                     if (hint != null) " • ${hint.first}x${hint.second}" else ""
+
+            val iconView = card.findViewById<ImageView>(R.id.gameIcon)
+            val iconPath = library.iconPath(entry)
+            val iconBmp = if (iconPath != null) {
+                try {
+                    BitmapFactory.decodeFile(iconPath)
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            if (iconBmp != null) {
+                iconView.setImageBitmap(iconBmp)
+                iconView.imageTintList = null
+                iconView.colorFilter = null
+            } else {
+                iconView.setImageResource(R.drawable.ic_play_arrow)
+                iconView.imageTintList = tileTint
+            }
+
             card.setOnClickListener {
-                val intent = Intent(this, EmulatorActivity::class.java)
-                intent.putExtra(EmulatorActivity.EXTRA_PATH, file.absolutePath)
-                startActivity(intent)
+                launchGame(entry)
             }
             card.findViewById<MaterialButton>(R.id.btnInfo).setOnClickListener {
-                showInfo(file)
+                showInfo(entry)
             }
             card.findViewById<MaterialButton>(R.id.btnDelete).setOnClickListener {
                 AlertDialog.Builder(this, com.google.android.material.R.style.ThemeOverlay_Material3_Dialog)
                     .setTitle("Hapus game?")
-                    .setMessage(file.name)
+                    .setMessage(entry.displayName)
                     .setPositiveButton("Hapus") { _, _ ->
-                        if (file.delete()) {
-                            Toast.makeText(this, "Dihapus", Toast.LENGTH_SHORT).show()
-                            refreshGames()
-                        }
+                        Thread {
+                            try {
+                                library.removeEntry(entry)
+                            } catch (e: Exception) {
+                                // best effort; refresh below reflects reality
+                            }
+                            runOnUiThread {
+                                Toast.makeText(this, "Dihapus", Toast.LENGTH_SHORT).show()
+                                refreshGames()
+                            }
+                        }.start()
                     }
                     .setNegativeButton("Batal", null)
                     .show()
@@ -172,10 +225,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showInfo(file: File) {
+    private fun launchGame(entry: GameEntry) {
         Thread {
+            val file = try {
+                library.ensureLocalCopy(entry)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Tidak bisa membuka game: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+                return@Thread
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val intent = Intent(this, EmulatorActivity::class.java)
+                intent.putExtra(EmulatorActivity.EXTRA_PATH, file.absolutePath)
+                startActivity(intent)
+            }
+        }.start()
+    }
+
+    private fun showFoldersDialog() {
+        val folders = library.folderUris().sorted()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        if (folders.isEmpty()) {
+            box.addView(TextView(this).apply {
+                text = "Belum ada folder yang diimpor. Ketuk “Import Folder Game” untuk memilih folder berisi game .vxp/.axf."
+                textSize = 14f
+            })
+        }
+        val dialog = AlertDialog.Builder(this, com.google.android.material.R.style.ThemeOverlay_Material3_Dialog)
+            .setTitle("Folder Game")
+            .setView(box)
+            .setPositiveButton("Tutup", null)
+            .create()
+        for (uriStr in folders) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, 12, 0, 12)
+            }
+            val label = TextView(this).apply {
+                text = library.folderDisplayName(uriStr)
+                textSize = 15f
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val removeBtn = MaterialButton(this).apply {
+                text = "Hapus"
+                setOnClickListener {
+                    library.removeFolder(uriStr)
+                    dialog.dismiss()
+                    Toast.makeText(this@MainActivity, "Folder dihapus dari library", Toast.LENGTH_SHORT).show()
+                    refreshGames()
+                }
+            }
+            row.addView(label)
+            row.addView(removeBtn)
+            box.addView(row)
+        }
+        dialog.show()
+    }
+
+    private fun showInfo(entry: GameEntry) {
+        Thread {
+            val file = try {
+                library.ensureLocalCopy(entry)
+            } catch (e: Exception) {
+                null
+            }
             val info = try {
-                VxpLoader.inspect(file.readBytes(), file.name)
+                if (file != null) VxpLoader.inspect(file.readBytes(), entry.fileName) else null
             } catch (e: Exception) {
                 null
             }
