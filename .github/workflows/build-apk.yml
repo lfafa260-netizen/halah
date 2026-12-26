@@ -47,9 +47,16 @@ jobs:
 
       - name: Install Gradle 8.9 and generate wrapper
         run: |
-          curl -L --fail -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          set +e
+          curl -L --fail --retry 6 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          curl_code=$?
+          if [ $curl_code -ne 0 ]; then echo "::error::curl gradle.zip exit=$curl_code"; exit $curl_code; fi
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
+          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin > /tmp/wrapper.log 2>&1
+          code=$?
+          grep -E "error:|FAILED|What went wrong|Could not|e: " /tmp/wrapper.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+          tail -40 /tmp/wrapper.log
+          exit $code
 
       - name: Build debug APK (installable, debug-signed)
         run: |
@@ -66,15 +73,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.0.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.7.0.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.1.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.7.1.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.7.0
+          name: halah-vxp-emulator-v1.7.1
           path: dist/*
           if-no-files-found: error
 
@@ -82,19 +89,22 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.0' }}
-          name: Halah VXP Emulator v1.7.0
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.1' }}
+          name: Halah VXP Emulator v1.7.1
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.7.0
+            ## Halah VXP Emulator v1.7.1
 
             A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **What's new in v1.7.0**
-            - **Import by folder, J2ME-Loader style:** pick a folder once and *every* game inside it (recursive, including subfolders) appears in the library — with the game's own name from its package tag and its real icon extracted from the package resources. Folders can be added, listed and removed ("Kelola Folder Game"); games imported the old single-file way keep working. Playing a folder game copies it into the app cache on first launch.
-            - **MREmu's C++ graphics core is now compiled into the APK:** `Canvas` and the `master_blt` blitter (all format conversions, transparency and alpha blending) are ported verbatim from XimikBoda/MREmu into `app/src/main/cpp/mremu/` and run natively for every non-RGB565 guest blit, replacing the old per-pixel Kotlin loop. The remaining MREmu layer/text/compositing logic (ported in v1.6.0) now sits on top of the same canvas model.
-            - **Carried over from v1.6.0:** MTKCANVAS-signed canvases, honoured clip rects, retained screen buffer, bitstream/res2/socket APIs, light theme, larger game screen with the log hidden during gameplay.
+            **What's new in v1.7.1 (hotfix)**
+            - **Force-close on open fixed.** The native engine library is now built with the C++ runtime statically linked, so it loads on every device without needing a separate shared STL library. The MREmu C++ blit is additionally guarded at runtime (any failure falls back to the Kotlin implementation instead of crashing), emulator start-up reports errors instead of closing, and library scanning/parsing can no longer take the app down because of a single bad game file. If anything ever does crash, the stack trace is saved and shown on the next launch ("Crash sebelumnya") so it can be reported.
+
+            **Carried over from v1.7.0**
+            - **Import by folder, J2ME-Loader style:** pick a folder once and *every* game inside it (recursive, including subfolders) appears in the library — with the game's own name from its package tag and its real icon extracted from the package resources. Folders can be added, listed and removed ("Kelola Folder Game").
+            - **MREmu's C++ graphics core compiled into the APK:** `Canvas` and the `master_blt` blitter (all format conversions, transparency and alpha blending) ported from XimikBoda/MREmu into `app/src/main/cpp/mremu/`, running natively for every non-RGB565 guest blit.
+            - MTKCANVAS-signed canvases, honoured clip rects, retained screen buffer, bitstream/res2/socket APIs, light theme, larger game screen with the log hidden during gameplay.
 
             ### How to use
             1. Install this APK.
@@ -102,10 +112,10 @@ jobs:
             3. Tap the game in your library to play it on the virtual screen + keypad.
 
             ### Release contents
-            - `halah-vxp-emulator-v1.7.0.apk` — debug-signed APK (installable for testing)
+            - `halah-vxp-emulator-v1.7.1.apk` — debug-signed APK (installable for testing)
             - `checksums-sha256.txt` — SHA-256 checksums
 
             > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, pause it to reveal the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.7.0.apk
+            dist/halah-vxp-emulator-v1.7.1.apk
             dist/checksums-sha256.txt

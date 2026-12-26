@@ -1,4 +1,11 @@
 cmake_minimum_required(VERSION 3.22.1)
+
+# Statically link the C++ runtime so libhalah_engine.so is self-contained:
+# v1.7.0's .so depended on the shared STL, which may be missing on some
+# devices (UnsatisfiedLinkError -> force close when opening a game).
+# The Android toolchain reads ANDROID_STL during project(), so set it here.
+set(ANDROID_STL c++_static CACHE STRING "STL variant" FORCE)
+
 project(halah_engine C CXX)
 
 # Native guest engine: sparse paged memory + ARMv5TE/Thumb interpreter

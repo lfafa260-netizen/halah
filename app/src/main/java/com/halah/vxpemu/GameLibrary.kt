@@ -290,7 +290,14 @@ class GameLibrary(private val context: Context) {
 
         // Parse name/icon for entries that need it (new or changed).
         for (e in entries) {
-            if (!e.metaParsed) parseMeta(e)
+            if (!e.metaParsed) {
+                try {
+                    parseMeta(e)
+                } catch (t: Throwable) {
+                    // One bad package must not abort the whole refresh.
+                    e.metaParsed = true
+                }
+            }
         }
 
         val sorted = entries.sortedBy { it.displayName.lowercase() }
@@ -339,11 +346,35 @@ class GameLibrary(private val context: Context) {
     private fun readEntryBytes(entry: GameEntry): ByteArray? {
         return try {
             when (entry.kind) {
-                "file" -> File(entry.source).readBytes()
+                "file" -> {
+                    val f = File(entry.source)
+                    if (f.length() > MAX_META_BYTES) null else f.readBytes()
+                }
                 else -> context.contentResolver.openInputStream(Uri.parse(entry.source))
-                    ?.use { it.readBytes() }
+                    ?.use { ins ->
+                        // Bounded read: never slurp an unbounded stream
+                        // into memory while parsing metadata.
+                        val bos = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(64 * 1024)
+                        var total = 0L
+                        var result: ByteArray? = null
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) {
+                                result = bos.toByteArray()
+                                break
+                            }
+                            total += n
+                            if (total > MAX_META_BYTES) {
+                                result = null
+                                break
+                            }
+                            bos.write(buf, 0, n)
+                        }
+                        result
+                    }
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             null
         }
     }
@@ -383,8 +414,10 @@ class GameLibrary(private val context: Context) {
                     icon.recycle()
                 }
             }
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             // Keep the filename-based name; the game may still run.
+            // Throwable (not just Exception): an OutOfMemoryError while
+            // parsing one bad package must not kill the app.
         }
     }
 

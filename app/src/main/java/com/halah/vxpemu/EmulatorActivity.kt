@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.ImageView
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.google.android.material.button.MaterialButton
 import com.halah.vxpemu.core.MreMachine
@@ -55,13 +56,25 @@ class EmulatorActivity : AppCompatActivity() {
         findViewById<TextView>(R.id.gameTitle).text =
             if (demo) "Demo Keypad" else (file?.name ?: "Emulator")
 
-        machine = MreMachine(this, file, demo) { msg ->
-            synchronized(logLock) {
-                pendingLog.append(msg).append('\n')
-                if (pendingLog.length > 16000) {
-                    pendingLog.delete(0, pendingLog.length - 16000)
+        machine = try {
+            MreMachine(this, file, demo) { msg ->
+                synchronized(logLock) {
+                    pendingLog.append(msg).append('\n')
+                    if (pendingLog.length > 16000) {
+                        pendingLog.delete(0, pendingLog.length - 16000)
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            // Never force-close here: if the native engine cannot start
+            // (library load failure etc.), tell the user and go back.
+            Toast.makeText(
+                this,
+                "Gagal memulai emulator: ${t.message}",
+                Toast.LENGTH_LONG
+            ).show()
+            finish()
+            return
         }
         screenView.setImageBitmap(machine.frameBitmap)
 
