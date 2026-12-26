@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Gradle 8.9 and generate wrapper
         run: |
-          curl -L --fail -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          curl -L --fail --retry 6 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
           unzip -q /tmp/gradle.zip -d /tmp
           /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
 
