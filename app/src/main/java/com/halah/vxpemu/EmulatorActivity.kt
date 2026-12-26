@@ -24,6 +24,8 @@ class EmulatorActivity : AppCompatActivity() {
     private lateinit var logText: TextView
     private lateinit var logScroll: ScrollView
     private lateinit var btnPause: MaterialButton
+    private lateinit var logCard: View
+    private lateinit var logLabel: View
 
     @Volatile private var running = true
     @Volatile private var paused = false
@@ -43,6 +45,8 @@ class EmulatorActivity : AppCompatActivity() {
         logText = findViewById(R.id.logText)
         logScroll = findViewById(R.id.logScroll)
         btnPause = findViewById(R.id.btnPause)
+        logCard = findViewById(R.id.logCard)
+        logLabel = findViewById(R.id.logLabel)
 
         val demo = intent.getBooleanExtra(EXTRA_DEMO, false)
         val path = intent.getStringExtra(EXTRA_PATH)
@@ -87,12 +91,16 @@ class EmulatorActivity : AppCompatActivity() {
             paused = !paused
             btnPause.text = if (paused) "Lanjut" else "Jeda"
             btnPause.setIconResource(if (paused) R.drawable.ic_play_arrow else R.drawable.ic_pause)
+            // The log stays hidden during gameplay (clear, uncropped screen);
+            // it only appears while paused for inspection.
+            setLogVisible(paused)
         }
         findViewById<MaterialButton>(R.id.btnReset).setOnClickListener {
             resetRequested = true
             paused = false
             btnPause.text = "Jeda"
             btnPause.setIconResource(R.drawable.ic_pause)
+            setLogVisible(false)
             appendUiLog("— restart —\n")
         }
         findViewById<MaterialButton>(R.id.btnExit).setOnClickListener {
@@ -100,6 +108,12 @@ class EmulatorActivity : AppCompatActivity() {
         }
 
         startGuestThread(demo)
+    }
+
+    private fun setLogVisible(show: Boolean) {
+        val vis = if (show) View.VISIBLE else View.GONE
+        logCard.visibility = vis
+        logLabel.visibility = vis
     }
 
     private fun bindKey(viewId: Int, code: Int) {

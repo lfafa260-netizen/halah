@@ -66,15 +66,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.5.0.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.5.0.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.6.0.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.6.0.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.5.0
+          name: halah-vxp-emulator-v1.6.0
           path: dist/*
           if-no-files-found: error
 
@@ -82,20 +82,21 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.5.0' }}
-          name: Halah VXP Emulator v1.5.0
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.6.0' }}
+          name: Halah VXP Emulator v1.6.0
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.5.0
+            ## Halah VXP Emulator v1.6.0
 
             A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **What's new in v1.5.0**
-            - **Native 2D rendering in C:** layer compositing, blits, fills and mirror operations now run in compiled C instead of per-pixel Kotlin loops. Fullscreen fills and layer blends cost a single native call, and only the screen rows that actually changed are re-uploaded each frame — a large rendering speedup on top of v1.4.0's native CPU engine.
-            - **Rendering defect fixes:** guest writes directly into its canvas buffers are now always read back (previously some layers kept stale pixels), and layers without a named transparent colour are fully opaque instead of incorrectly treating pure-black pixels as transparent.
-            - **Audio fixes:** background music and one-shot sound effects now play on independent channels, so an effect no longer cuts off the music (and vice versa). The built-in MIDI synth uses soft-clip saturation instead of harsh clipping, so dense polyphonic passages no longer crackle; stereo WAV files are properly downmixed to mono.
-            - **New look:** the interface is now always-dark in the style of J2ME Loader / eka2l1 — deep charcoal surfaces, teal accents and rounded keypad keys, regardless of the system theme.
+            **What's new in v1.6.0**
+            - **Graphics core rebuilt on the MREmu model:** canvases now carry the real `MTKCANVAS` header (signature, frame count, colour format, per-frame properties), so games that inspect canvas signatures, frame counts or GIF animation frames work correctly. Blits and draws are frame- and format-aware (RGB565/888/ARGB/PARGB), honour the global clip rect and per-layer clips (`vm_graphic_set_clip` / `set_layer_clip` are no longer ignored), and the screen buffer is retained between flushes instead of being cleared — overlays and partial updates no longer punch black holes in the picture.
+            - **Drawing primitives aligned with the firmware:** two-colour `fill_rect` (border + interior), ellipse outline, `set_pixel_ex`, layer locking (`vm_graphic_lock`/`unlock`), screen-buffer init/finalize, and correct `active_layer`/`delete_layer` result codes.
+            - **More of the `vm_*` surface implemented:** PCM bitstream audio (`vm_bitstream_audio_*`), the `mre-2.0` resource table (`vm_res_init_with_language`, `vm_res_get_string/image/audio`, `vm_res_delete`), guest dynamic arrays, UTC time, sysconf/app-state persistence, DNS lookup, real TCP/UDP sockets with connect/readable callbacks, and sensor/XML/input stub answers matching the reference emulator.
+            - **New look — light mode:** the interface is now a bright Material 3 light theme (white cards, soft blue-grey background, teal accents) regardless of the system theme.
+            - **Bigger, clearer game screen:** the emulator log panel is hidden while you play (it appears when you pause), and the layout is tightened so the game picture gets noticeably more room and is never cropped.
             - **Carried over from v1.4.0:** the guest CPU and memory run in compiled C (`halah_engine.c`, -O3) behind a thin JNI bridge, while Kotlin keeps the UI, the `.vxp` loader and the `vm_*` host services.
 
             ### How to use
@@ -104,10 +105,10 @@ jobs:
             3. Tap the game in your library to play it on the virtual screen + keypad.
 
             ### Release contents
-            - `halah-vxp-emulator-v1.5.0.apk` — debug-signed APK (installable for testing)
+            - `halah-vxp-emulator-v1.6.0.apk` — debug-signed APK (installable for testing)
             - `checksums-sha256.txt` — SHA-256 checksums
 
-            > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, open the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
+            > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, pause it to reveal the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.5.0.apk
+            dist/halah-vxp-emulator-v1.6.0.apk
             dist/checksums-sha256.txt

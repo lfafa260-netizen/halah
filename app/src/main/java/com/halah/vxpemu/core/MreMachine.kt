@@ -13,6 +13,13 @@ import android.media.AudioTrack
 import android.media.MediaPlayer
 import android.os.Vibrator
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.UnknownHostException
 import java.util.Calendar
 import java.util.Collections
 import java.util.Locale
@@ -134,7 +141,8 @@ class MreMachine(
             "vm_graphic_drawrect", "vm_graphic_fill_ellipse_ex", "vm_graphic_fill_ellipse",
             "vm_graphic_draw_image_from_memory", "vm_graphic_draw_gif", "vm_graphic_draw_image",
             "vm_graphic_draw_image_ex", "vm_graphic_setpixel", "vm_graphic_drawline",
-            "vm_dd_img_flood"
+            "vm_dd_img_flood", "vm_graphic_ellipse", "vm_graphic_set_pixel_ex",
+            "vm_graphic_lock", "vm_graphic_flush_buffer", "vm_initialize_screen_buffer"
         )
     }
 
@@ -191,7 +199,19 @@ class MreMachine(
         var dirtyY0: Int = 0
         var dirtyX1: Int = 0
         var dirtyY1: Int = 0
+        // Per-layer clip rect (MREmu AppGraphic::layer::clip), inclusive
+        // right/bottom edges, applied when flag is set.
+        var clip: ClipRect = ClipRect()
     }
+
+    /** Clip rectangle, MREmu-style: inclusive right/bottom when [flag]. */
+    private class ClipRect(
+        var flag: Boolean = false,
+        var x1: Int = 0,
+        var y1: Int = 0,
+        var x2: Int = 0,
+        var y2: Int = 0
+    )
 
     private class ImageEntry(
         var canvas: Int,
@@ -200,7 +220,11 @@ class MreMachine(
         val h: Int,
         var pixels: ShortArray,
         var transparent: Int = TRANSPARENT_KEY,
-        val decoded: Boolean
+        val decoded: Boolean,
+        // Whether the transparent colour actually applies (MREmu cfp.flag).
+        // Opaque images must not key out 0xF81F pixels.
+        var transEnabled: Boolean = false,
+        var frameCount: Int = 1
     )
 
     private val layers = mutableListOf<Layer>()
@@ -210,6 +234,16 @@ class MreMachine(
     private var globalColor = 0
     private var fontSize = 12
     private var textClip: IntArray? = null // left, top, right, bottom
+    // Global clip rect (MREmu AppGraphic::clip) + old-style screen buffer
+    // state (GraphicOld.cpp): lock/initialize create a fullscreen layer
+    // addressed by vm_graphic_get_buffer().
+    private var globalClip = ClipRect()
+    private var oldLayer = -1
+    private var oldLayerInited = false
+    // Set by vm_graphic_flush_screen: deliver PAINT at the next event
+    // opportunity instead of waiting for the 33 ms throttle (MREmu runs
+    // the PAINT callback synchronously there; Halah cannot re-enter).
+    private var paintRequested = false
 
     // guest callbacks & events
     private var sysevtCb = 0
@@ -283,6 +317,45 @@ class MreMachine(
     private var midiPaused = false
     private var midiStartAtMs = 0L
     private var midiIdCounter = 0
+    /** MREmu Bitstream: host PCM ring fed by vm_bitstream_audio_put_data. */
+    private class Bitstream(val srcAddr: Int, val native: Boolean) {
+        val buffer = ShortArray(10 * 1024)
+        var rate = 44100
+        var channels = 1
+        var bits = 16
+        var dataSizeSamples = 0
+        var finished = false
+    }
+
+    private val bitstreams = mutableMapOf<Int, Bitstream>()
+    private var nextBitstreamId = 1
+    private var bitstreamVolume6 = 4
+    private val bitstreamLock = Object()
+    @Volatile private var bitstreamThread: Thread? = null
+    @Volatile private var bitstreamRunning = false
+
+    // ---- MREmu dyn_array / res2 / sockets / xml-error state ----
+    private val dynArrayStructs = mutableSetOf<Int>()
+    private var res2Parsed = false
+    private val res2Map = mutableMapOf<Int, IntArray>()
+    private var resStringsBlock = 0
+    private val resStringsMap = mutableMapOf<Int, Int>()
+    private val resAllocCache = mutableMapOf<Int, Int>()
+    private class TcpState(val socket: Socket, val cb: Int, val handle: Int) {
+        val inQueue = java.util.concurrent.ConcurrentLinkedQueue<ByteArray>()
+        @Volatile var inOffset = 0
+        @Volatile var eof = false
+        @Volatile var closed = false
+    }
+    private val tcpStates = mutableMapOf<Int, TcpState>()
+    private val udpSockets = mutableMapOf<Int, DatagramSocket>()
+    private val udpCallbacks = mutableMapOf<Int, Int>()
+    private val udpPackets = mutableMapOf<Int, MutableList<Triple<ByteArray, String, Int>>>()
+    private val udpPacketsLock = Object()
+    private var nextSockHandle = 1
+    private val pendingSockEvents = java.util.concurrent.ConcurrentLinkedQueue<Triple<Int, Int, Int>>()
+    private var xmlLastError = ""
+
     private var mixedOpen = false
 
     // text rendering cache (single-entry: the guest redraws the same lines)
@@ -332,6 +405,31 @@ class MreMachine(
         globalColor = 0
         fontSize = 12
         textClip = null
+        globalClip = ClipRect()
+        oldLayer = -1
+        oldLayerInited = false
+        paintRequested = false
+        stopAllBitstreams()
+        bitstreams.clear()
+        dynArrayStructs.clear()
+        res2Parsed = false
+        res2Map.clear()
+        resStringsBlock = 0
+        resStringsMap.clear()
+        resAllocCache.clear()
+        for ((_, st) in tcpStates) {
+            st.closed = true
+            try { st.socket.close() } catch (e: Exception) { /* ignore */ }
+        }
+        tcpStates.clear()
+        for ((_, ds) in udpSockets) {
+            try { ds.close() } catch (e: Exception) { /* ignore */ }
+        }
+        udpSockets.clear()
+        udpCallbacks.clear()
+        synchronized(udpPacketsLock) { udpPackets.clear() }
+        pendingSockEvents.clear()
+        xmlLastError = ""
         dataBase = 0
         bootHeapBase = 0
         bootHeapLimit = 0
@@ -980,6 +1078,28 @@ class MreMachine(
      * Transparency: a 565-range transparentColor is the key color (skipped
      * on every layer, including the first); 0xFFFFFFFF means fully opaque.
      */
+    /** MREmu vm_graphic_flush_layer pacing: sleep to the next 30 fps boundary. */
+    private fun paceFlushLayer() {
+        try {
+            val nowUs = System.nanoTime() / 1000L
+            val remainUs = 33333L - (nowUs % 33333L)
+            if (remainUs > 500L) Thread.sleep(remainUs / 1000L)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private fun deleteLayerInternal(handle: Int, freeBuf: Boolean) {
+        if (handle !in layers.indices) return
+        val removed = layers.removeAt(handle)
+        if (freeBuf && removed.guestBuf != 0) guestFree(removed.guestBuf)
+        if (handle < activeLayer) activeLayer--
+        if (handle < oldLayer) oldLayer--
+        if (oldLayer >= layers.size) oldLayer = -1
+        if (activeLayer >= layers.size) activeLayer = maxOf(0, layers.size - 1)
+        if (layers.isEmpty()) implicitPrimary = false
+    }
+
     private fun flushGuestCanvases(handles: List<Int>?) {
         if (layers.isEmpty()) return
         val selected: List<Int> = handles ?: layers.indices.toList()
@@ -994,11 +1114,10 @@ class MreMachine(
         val frameSize = screenW * screenH
         if (composeBuf.size != frameSize) composeBuf = IntArray(frameSize)
         if (pixels.size != frameSize) pixels = IntArray(frameSize) { 0xFF000000.toInt() }
-        if (handles == null) {
-            java.util.Arrays.fill(composeBuf, 0xFF000000.toInt())
-        } else {
-            System.arraycopy(pixels, 0, composeBuf, 0, frameSize)
-        }
+        // MREmu keeps the screen buffer between flushes: pixels not covered
+        // by any opaque layer pixel keep their previous value. Clearing to
+        // black here punched holes in games that flush overlays only.
+        System.arraycopy(pixels, 0, composeBuf, 0, frameSize)
 
         val n = selLayers.size
         val xs = IntArray(n)
@@ -1051,20 +1170,55 @@ class MreMachine(
         return ptr
     }
 
-    private fun makeProp(w: Int, h: Int, byteLen: Int): ByteArray {
-        // struct frame_prop: width@6, height@8, trans_color@14, offset@16 (20 bytes).
+    private fun makeProp(
+        w: Int, h: Int, byteLen: Int,
+        flag: Int = 0, trans: Int = TRANSPARENT_KEY
+    ): ByteArray {
+        // struct frame_prop: flag@0, width@6, height@8, trans_color@14, offset@16 (20 bytes).
         val prop = ByteArray(20)
+        prop[0] = flag.toByte()
         prop[6] = w.toByte()
         prop[7] = (w ushr 8).toByte()
         prop[8] = h.toByte()
         prop[9] = (h ushr 8).toByte()
-        prop[14] = TRANSPARENT_KEY.toByte()
-        prop[15] = (TRANSPARENT_KEY ushr 8).toByte()
+        prop[14] = trans.toByte()
+        prop[15] = (trans ushr 8).toByte()
         prop[16] = byteLen.toByte()
         prop[17] = (byteLen ushr 8).toByte()
         prop[18] = (byteLen ushr 16).toByte()
         prop[19] = (byteLen ushr 24).toByte()
         return prop
+    }
+
+    private fun putU16(b: ByteArray, off: Int, v: Int) {
+        b[off] = v.toByte()
+        b[off + 1] = (v ushr 8).toByte()
+    }
+
+    private fun putU32(b: ByteArray, off: Int, v: Int) {
+        b[off] = v.toByte()
+        b[off + 1] = (v ushr 8).toByte()
+        b[off + 2] = (v ushr 16).toByte()
+        b[off + 3] = (v ushr 24).toByte()
+    }
+
+    /** Write the 32-byte MTKCANVAS signature + first frame property (MREmu layout). */
+    private fun writeCanvasHeader(
+        canvas: Int, frameCount: Int, format: Int, flag: Int,
+        w: Int, h: Int, transColor: Int, offset: Int
+    ) {
+        val hdr = ByteArray(32)
+        val magic = "MTKCANVAS".toByteArray(Charsets.US_ASCII)
+        System.arraycopy(magic, 0, hdr, 0, 9)
+        hdr[9] = frameCount.toByte()
+        hdr[10] = 0xFF.toByte()
+        hdr[11] = format.toByte()
+        hdr[12] = flag.toByte()
+        putU16(hdr, 17, w)
+        putU16(hdr, 19, h)
+        putU32(hdr, 24, transColor)
+        putU32(hdr, 28, offset)
+        memory.writeBytes(canvas, hdr)
     }
 
     private fun registerImage(image: ImageEntry) {
@@ -1112,18 +1266,9 @@ class MreMachine(
         return minOf(remaining, MAX_GUEST_IMAGE_BYTES.toLong()).toInt().coerceAtLeast(0)
     }
 
-    /** Decode an encoded image stream from guest memory to RGB565 pixels. */
-    private fun decodeGuestImage(addr: Int, len: Int): Triple<Int, Int, ShortArray>? {
-        if (addr == 0) return null
-        var available = guestRamAvailable(addr)
-        if (len > 0) available = minOf(available, len)
-        if (available < 8) return null
-        val data = memory.readBytes(addr, available)
-        val bmp = try {
-            BitmapFactory.decodeByteArray(data, 0, data.size)
-        } catch (e: Exception) {
-            null
-        } ?: return null
+    private class DecodedFrame(val w: Int, val h: Int, val pixels: ShortArray, val hasTrans: Boolean)
+
+    private fun bitmapToFrame(bmp: Bitmap): DecodedFrame? {
         val w = bmp.width
         val h = bmp.height
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
@@ -1134,38 +1279,150 @@ class MreMachine(
         bmp.getPixels(argb, 0, w, 0, 0, w, h)
         bmp.recycle()
         val pixels565 = ShortArray(w * h)
+        var hasTrans = false
         var i = 0
         while (i < argb.size) {
             val px = argb[i]
             val a = (px ushr 24) and 0xFF
-            pixels565[i] = if (a < 0x40) {
-                TRANSPARENT_KEY.toShort()
+            if (a < 0x40) {
+                pixels565[i] = TRANSPARENT_KEY.toShort()
+                hasTrans = true
             } else {
-                rgb565((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF).toShort()
+                pixels565[i] = rgb565((px ushr 16) and 0xFF, (px ushr 8) and 0xFF, px and 0xFF).toShort()
             }
             i++
         }
-        return Triple(w, h, pixels565)
+        return DecodedFrame(w, h, pixels565, hasTrans)
+    }
+
+    /** Split an animated GIF into full-canvas frames (MREmu load_image_gif). */
+    private fun decodeGifFrames(data: ByteArray): List<DecodedFrame>? {
+        val movie = try {
+            android.graphics.Movie.decodeByteArray(data)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val w = movie.width()
+        val h = movie.height()
+        if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return null
+        val duration = movie.duration()
+        val endT = if (duration > 0) duration else 1
+        val frames = mutableListOf<DecodedFrame>()
+        var lastHash = 0
+        val scratch = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val cnv = Canvas(scratch)
+        var t = 0
+        var samples = 0
+        while (t < endT && samples < 600) {
+            movie.setTime(t)
+            cnv.drawColor(0)
+            movie.draw(cnv, 0f, 0f)
+            val copy = Bitmap.createBitmap(scratch)
+            val f = bitmapToFrame(copy)
+            if (f != null) {
+                var hash = 1
+                for (v in f.pixels) hash = hash * 31 + v.toInt()
+                if (frames.isEmpty() || hash != lastHash) {
+                    frames.add(f)
+                    lastHash = hash
+                }
+            }
+            t += 10
+            samples++
+        }
+        scratch.recycle()
+        return if (frames.isEmpty()) null else frames
+    }
+
+    /** Decode an encoded image stream from guest memory to RGB565 frames. */
+    private fun decodeGuestImageFrames(addr: Int, len: Int): List<DecodedFrame>? {
+        if (addr == 0) return null
+        var available = guestRamAvailable(addr)
+        if (len > 0) available = minOf(available, len)
+        if (available < 8) return null
+        val data = memory.readBytes(addr, available)
+        val isGif = data.size > 3 &&
+            data[0] == 'G'.code.toByte() && data[1] == 'I'.code.toByte() && data[2] == 'F'.code.toByte()
+        if (isGif) {
+            val frames = decodeGifFrames(data)
+            if (frames != null && frames.isNotEmpty()) return frames
+        }
+        val bmp = try {
+            BitmapFactory.decodeByteArray(data, 0, data.size)
+        } catch (e: Exception) {
+            null
+        } ?: return null
+        val single = bitmapToFrame(bmp) ?: return null
+        return listOf(single)
+    }
+
+    /** First frame only (legacy draw-image paths). */
+    private fun decodeGuestImage(addr: Int, len: Int): Triple<Int, Int, ShortArray>? {
+        val f = decodeGuestImageFrames(addr, len)?.firstOrNull() ?: return null
+        return Triple(f.w, f.h, f.pixels)
     }
 
     private fun loadGuestImage(addr: Int, len: Int): Int {
-        val (w, h, pixels565) = decodeGuestImage(addr, len) ?: return 0
-        val pixelBytes = ByteArray(pixels565.size * 2)
-        var i = 0
-        while (i < pixels565.size) {
-            val v = pixels565[i].toInt() and 0xFFFF
-            pixelBytes[i * 2] = v.toByte()
-            pixelBytes[i * 2 + 1] = (v ushr 8).toByte()
-            i++
+        val frames = decodeGuestImageFrames(addr, len) ?: return 0
+        // Canvas body: frame0 data, then (frame_property + data) per extra
+        // frame; the 32-byte header carries signature + first frame property.
+        val parts = mutableListOf<ByteArray>()
+        var bodySize = 0
+        for ((idx, f) in frames.withIndex()) {
+            if (idx > 0) {
+                val cfp = ByteArray(20)
+                cfp[0] = if (f.hasTrans) 1 else 0
+                putU16(cfp, 5, f.w)
+                putU16(cfp, 7, f.h)
+                putU32(cfp, 12, if (f.hasTrans) TRANSPARENT_KEY else -1)
+                putU32(cfp, 16, f.pixels.size * 2)
+                parts.add(cfp)
+                bodySize += 20
+            }
+            val pb = ByteArray(f.pixels.size * 2)
+            var i = 0
+            while (i < f.pixels.size) {
+                val v = f.pixels[i].toInt() and 0xFFFF
+                pb[i * 2] = v.toByte()
+                pb[i * 2 + 1] = (v ushr 8).toByte()
+                i++
+            }
+            parts.add(pb)
+            bodySize += pb.size
         }
-        val canvas = publishBlock(VM_CANVAS_DATA_OFFSET, pixelBytes)
+        val body = ByteArray(bodySize)
+        var off = 0
+        for (part in parts) {
+            System.arraycopy(part, 0, body, off, part.size)
+            off += part.size
+        }
+        val canvas = publishBlock(VM_CANVAS_DATA_OFFSET, body)
         if (canvas == 0) return 0
-        val propAddr = publishBlock(0, makeProp(w, h, pixelBytes.size))
+        val f0 = frames[0]
+        writeCanvasHeader(
+            canvas, frames.size, 0,
+            if (f0.hasTrans) 1 else 0, f0.w, f0.h,
+            if (f0.hasTrans) TRANSPARENT_KEY else -1,
+            f0.pixels.size * 2
+        )
+        val propAddr = publishBlock(
+            0,
+            makeProp(
+                f0.w, f0.h, f0.pixels.size * 2,
+                if (f0.hasTrans) 1 else 0,
+                if (f0.hasTrans) TRANSPARENT_KEY else 0xFFFF
+            )
+        )
         if (propAddr == 0) {
             guestFree(canvas)
             return 0
         }
-        registerImage(ImageEntry(canvas, propAddr, w, h, pixels565, TRANSPARENT_KEY, true))
+        registerImage(
+            ImageEntry(
+                canvas, propAddr, f0.w, f0.h, f0.pixels, TRANSPARENT_KEY, true,
+                f0.hasTrans, frames.size
+            )
+        )
         return canvas
     }
 
@@ -1174,12 +1431,15 @@ class MreMachine(
         val bytes = wIn * hIn * 2
         val canvas = publishBlock(VM_CANVAS_DATA_OFFSET, ByteArray(bytes))
         if (canvas == 0) return 0
+        writeCanvasHeader(canvas, 1, 0, 0, wIn, hIn, 0, bytes)
         val propAddr = publishBlock(0, makeProp(wIn, hIn, bytes))
         if (propAddr == 0) {
             guestFree(canvas)
             return 0
         }
-        registerImage(ImageEntry(canvas, propAddr, wIn, hIn, ShortArray(0), TRANSPARENT_KEY, false))
+        registerImage(
+            ImageEntry(canvas, propAddr, wIn, hIn, ShortArray(0), TRANSPARENT_KEY, false, false, 1)
+        )
         return canvas
     }
 
@@ -1248,58 +1508,441 @@ class MreMachine(
         return null
     }
 
+    // ---------------- canvas headers (MREmu Canvas.cpp semantics) ----------------
+    // In-memory canvas layout: 12-byte signature ("MTKCANVAS" + frame_count
+    // + 0xFF + color_format), then per frame a packed 20-byte
+    // canvas_frame_property {flag u8, left u16, top u16, width u16,
+    // height u16, delay u16, trans_color_index u8, trans_color u32,
+    // offset u32} followed by the pixel data. Formats: 0=RGB565,
+    // 1=RGB888, 2=RGBA8888, 3=PARGB8888.
+
+    private class FrameInfo(
+        val flag: Int, val left: Int, val top: Int, val width: Int, val height: Int,
+        val delay: Int, val transColor: Int, val offset: Int, val dataAddr: Int
+    )
+
+    private fun isCanvasMagic(addr: Int): Boolean {
+        if (addr == 0) return false
+        val b = try {
+            memory.readBytes(addr, 9)
+        } catch (e: Exception) {
+            return false
+        }
+        if (b.size < 9) return false
+        for (i in 0 until 9) {
+            if (b[i] != "MTKCANVAS"[i].code.toByte()) return false
+        }
+        return true
+    }
+
+    /** Signature address for a canvas pointer (data or signature), or 0. */
+    private fun findCanvasSignature(buf: Int): Int {
+        if (buf == 0) return 0
+        if (isCanvasMagic(buf)) return buf
+        val alt = buf - VM_CANVAS_DATA_OFFSET
+        if (alt != 0 && isCanvasMagic(alt)) return alt
+        return 0
+    }
+
+    private fun canvasFrame(sig: Int, frameIndexIn: Int): FrameInfo? {
+        if (sig == 0) return null
+        var idx = frameIndexIn
+        if (idx > 0) idx-- // MREmu get_canvas_frame_by_ind quirk (1-based > 0)
+        val count = maxOf(memory.read8(sig + 9), 1)
+        if (idx < 0 || idx >= count) return null
+        var off = 12
+        var cfp = sig + 12
+        var i = 0
+        while (i < idx) {
+            cfp = sig + off
+            off += 20 + memory.read32(cfp + 16)
+            i++
+        }
+        cfp = sig + off
+        return FrameInfo(
+            flag = memory.read8(cfp),
+            left = memory.read16(cfp + 1),
+            top = memory.read16(cfp + 3),
+            width = memory.read16(cfp + 5),
+            height = memory.read16(cfp + 7),
+            delay = memory.read16(cfp + 9),
+            transColor = memory.read32(cfp + 12),
+            offset = memory.read32(cfp + 16),
+            dataAddr = cfp + 20
+        )
+    }
+
+    /**
+     * A resolved drawing surface (MREmu: canvas_frame_property of the
+     * target). [layer] is set for layer-backed surfaces (host shadow);
+     * [image] for registered canvases. Format 0 is RGB565.
+     */
+    private class Surface(
+        val dataAddr: Int,
+        val w: Int,
+        val h: Int,
+        val format: Int,
+        val transFlag: Boolean,
+        val transColor: Int,
+        val layer: Layer?,
+        val image: ImageEntry?
+    )
+
+    private fun layerTrans(layer: Layer): Pair<Boolean, Int> =
+        if (ul(layer.transparentColor) <= 0xFFFFL) {
+            Pair(true, layer.transparentColor and 0xFFFF)
+        } else {
+            Pair(false, -1)
+        }
+
+    private fun resolveSurface(buffer: Int): Surface? {
+        if (buffer == 0) {
+            val ptr = ensurePrimaryCanvas()
+            val layer = layers.firstOrNull() ?: return null
+            pushLayerDirty(layer)
+            val (f, c) = layerTrans(layer)
+            return Surface(ptr, layer.w, layer.h, 0, f, c, layer, null)
+        }
+        if (ul(buffer) < SURFACE_HANDLE_LIMIT.toLong()) {
+            val layer = layerByHandle(buffer) ?: return null
+            pushLayerDirty(layer)
+            val (f, c) = layerTrans(layer)
+            return Surface(layer.guestBuf, layer.w, layer.h, 0, f, c, layer, null)
+        }
+        for (layer in layers) {
+            if (layer.guestBuf != 0 &&
+                (buffer == layer.guestBuf || buffer == layer.guestBuf + VM_CANVAS_DATA_OFFSET)
+            ) {
+                pushLayerDirty(layer)
+                val (f, c) = layerTrans(layer)
+                return Surface(layer.guestBuf, layer.w, layer.h, 0, f, c, layer, null)
+            }
+        }
+        for (image in images) {
+            if (image.canvas == 0) continue
+            if (buffer == image.canvas || buffer == image.canvas + VM_CANVAS_DATA_OFFSET) {
+                return Surface(
+                    image.canvas + VM_CANVAS_DATA_OFFSET, image.w, image.h, 0,
+                    image.transEnabled, image.transparent, null, image
+                )
+            }
+        }
+        val sig = findCanvasSignature(buffer)
+        if (sig != 0) {
+            val frame = canvasFrame(sig, 0) ?: return null
+            if (frame.width <= 0 || frame.height <= 0) return null
+            return Surface(
+                frame.dataAddr, frame.width, frame.height, memory.read8(sig + 11),
+                frame.flag != 0, frame.transColor, null, null
+            )
+        }
+        return null
+    }
+
+    /**
+     * Buffer-form fallback for raw guest pixel blocks that are neither
+     * layers nor canvases (legacy games pass malloc'd framebuffers);
+     * treated as an RGB565 screen-stride block, as the old host did.
+     */
+    private fun resolveSurfaceOrRaw(buffer: Int): Surface? {
+        if (buffer == 0) return null
+        return resolveSurface(buffer) ?: Surface(buffer, screenW, screenH, 0, false, -1, null, null)
+    }
+
+    private fun color565ToRgba(c: Int): Int {
+        val r = ((c ushr 11) and 0x1F) * 255 / 31
+        val g = ((c ushr 5) and 0x3F) * 255 / 63
+        val b = (c and 0x1F) * 255 / 31
+        return (r shl 24) or (g shl 16) or (b shl 8) or 0xFF
+    }
+
+    /** [stX, stY, endX, endY) — box ∩ surface ∩ global clip ∩ layer clip. */
+    private fun clipBox(surf: Surface, x0: Int, y0: Int, x1: Int, y1: Int): IntArray {
+        var stX = maxOf(x0, 0)
+        var stY = maxOf(y0, 0)
+        var enX = minOf(x1, surf.w)
+        var enY = minOf(y1, surf.h)
+        if (globalClip.flag) {
+            stX = maxOf(stX, globalClip.x1)
+            stY = maxOf(stY, globalClip.y1)
+            enX = minOf(enX, globalClip.x2 + 1)
+            enY = minOf(enY, globalClip.y2 + 1)
+        }
+        val lc = surf.layer?.clip
+        if (lc != null && lc.flag) {
+            stX = maxOf(stX, lc.x1)
+            stY = maxOf(stY, lc.y1)
+            enX = minOf(enX, lc.x2 + 1)
+            enY = minOf(enY, lc.y2 + 1)
+        }
+        if (enX < stX) enX = stX
+        if (enY < stY) enY = stY
+        return intArrayOf(stX, stY, enX, enY)
+    }
+
+    /** Fill a pre-clipped box. Layer surfaces must be pulled by the caller. */
+    private fun surfFillRect(surf: Surface, x0: Int, y0: Int, x1: Int, y1: Int, color: Int) {
+        if (x1 <= x0 || y1 <= y0) return
+        val layer = surf.layer
+        if (layer != null) {
+            fillLayerRect(layer, x0, y0, x1, y1, color)
+        } else if (surf.dataAddr != 0) {
+            if (surf.format == 0) {
+                memory.fill565(surf.dataAddr, surf.w, x0, y0, x1 - x0, y1 - y0, color and 0xFFFF)
+            } else {
+                val bpp = colorBytesPerPixel(surf.format)
+                val packed = color565ToRgba(color and 0xFFFF)
+                var y = y0
+                while (y < y1) {
+                    var x = x0
+                    while (x < x1) {
+                        val cell = memory.readBytes(surf.dataAddr + (y * surf.w + x) * bpp, bpp)
+                        writeColorAt(cell, 0, surf.format, surf.transColor, packed)
+                        memory.writeBytes(surf.dataAddr + (y * surf.w + x) * bpp, cell)
+                        x++
+                    }
+                    y++
+                }
+            }
+        }
+    }
+
+    private fun surfPixel(surf: Surface, x: Int, y: Int, color: Int) {
+        val layer = surf.layer
+        if (layer != null) {
+            putPixel(layer, x, y, color)
+        } else if (surf.dataAddr != 0) {
+            if (surf.format == 0) {
+                memory.write16(surf.dataAddr + (y * surf.w + x) * 2, color)
+            } else {
+                val bpp = colorBytesPerPixel(surf.format)
+                val cell = memory.readBytes(surf.dataAddr + (y * surf.w + x) * bpp, bpp)
+                writeColorAt(cell, 0, surf.format, surf.transColor, color565ToRgba(color and 0xFFFF))
+                memory.writeBytes(surf.dataAddr + (y * surf.w + x) * bpp, cell)
+            }
+        }
+    }
+
+    private fun pullSurface(surf: Surface) {
+        surf.layer?.let { pullLayerPixels(it) }
+    }
+
+    /** Old-style no-buffer APIs target the lock layer, else layer 0 (MREmu GraphicOld). */
+    private fun oldStyleSurface(): Surface? {
+        val idx = if (oldLayer in layers.indices) oldLayer else 0
+        val layer = layerByHandle(idx) ?: layers.firstOrNull() ?: return null
+        pushLayerDirty(layer)
+        val (f, c) = layerTrans(layer)
+        return Surface(layer.guestBuf, layer.w, layer.h, 0, f, c, layer, null)
+    }
+
     private fun guestBlit(
         dst: Int, dxIn: Int, dyIn: Int, src: Int,
-        sxIn: Int, syIn: Int, wIn: Int, hIn: Int, alpha: Int
+        sxIn: Int, syIn: Int, wIn: Int, hIn: Int, alpha: Int, frameIndex: Int = 0
     ) {
-        var dx = dxIn
-        var dy = dyIn
-        var sx = sxIn
-        var sy = syIn
-        var width = wIn
-        var height = hIn
-        if (src == 0 || width <= 0 || height <= 0) return
-        val (dstPtr, dstW, dstH) = surfaceExtent(dst) ?: Triple(dst, screenW, screenH)
-        if (dstPtr == 0) return
-        val image = images.firstOrNull { src == it.canvas || src == it.canvas + VM_CANVAS_DATA_OFFSET }
-        val srcPtr: Int
-        val srcStride: Int
-        val srcBounds: Pair<Int, Int>?
-        val colorKey: Int?
-        if (image != null) {
-            srcPtr = image.canvas + VM_CANVAS_DATA_OFFSET
-            srcStride = image.w
-            srcBounds = Pair(image.w, image.h)
-            colorKey = image.transparent
+        if (src == 0 || wIn <= 0 || hIn <= 0) return
+        val dstSurf = resolveSurface(dst)
+            ?: Surface(dst, screenW, screenH, 0, false, -1, null, null)
+        if (dstSurf.dataAddr == 0) return
+        var srcData: Int
+        var srcW: Int
+        var srcH: Int
+        var srcFmt = 0
+        var srcTrans = -1
+        val xOff: Int
+        val yOff: Int
+        val sig = findCanvasSignature(src)
+        val frame = if (sig != 0) canvasFrame(sig, frameIndex) else null
+        if (sig != 0 && frame != null) {
+            srcData = frame.dataAddr
+            srcW = frame.width
+            srcH = frame.height
+            srcFmt = memory.read8(sig + 11)
+            if (frame.flag != 0) srcTrans = frame.transColor
+            xOff = dxIn - sxIn + frame.left
+            yOff = dyIn - syIn + frame.top
         } else {
-            val ext = surfaceExtent(src)
-            if (ext != null) {
-                srcPtr = ext.first
-                srcStride = ext.second
-                srcBounds = Pair(ext.second, ext.third)
+            val ss = resolveSurface(src)
+            if (ss != null) {
+                srcData = ss.dataAddr
+                srcW = ss.w
+                srcH = ss.h
+                srcFmt = ss.format
+                if (ss.transFlag) srcTrans = ss.transColor
+                xOff = dxIn - sxIn
+                yOff = dyIn - syIn
             } else {
-                srcPtr = src
-                srcStride = width
-                srcBounds = null
+                // Raw guest block: legacy behaviour (stride = width).
+                srcData = src
+                srcW = wIn
+                srcH = hIn
+                xOff = dxIn - sxIn
+                yOff = dyIn - syIn
             }
-            colorKey = null
         }
-        if (sx < 0) { dx -= sx; width += sx; sx = 0 }
-        if (sy < 0) { dy -= sy; height += sy; sy = 0 }
-        if (dx < 0) { sx -= dx; width += dx; dx = 0 }
-        if (dy < 0) { sy -= dy; height += dy; dy = 0 }
-        width = minOf(width, dstW - dx)
-        height = minOf(height, dstH - dy)
-        if (srcBounds != null) {
-            width = minOf(width, srcBounds.first - sx)
-            height = minOf(height, srcBounds.second - sy)
+        if (srcData == 0 || srcW <= 0 || srcH <= 0) return
+        val b = clipBox(dstSurf, dxIn, dyIn, dxIn + wIn, dyIn + hIn)
+        val stX = maxOf(b[0], xOff)
+        val stY = maxOf(b[1], yOff)
+        val enX = minOf(b[2], xOff + srcW)
+        val enY = minOf(b[3], yOff + srcH)
+        if (enX <= stX || enY <= stY) return
+        val srcX0 = stX - xOff
+        val srcY0 = stY - yOff
+        val bw = enX - stX
+        val bh = enY - stY
+        if (dstSurf.format == 0 && srcFmt == 0) {
+            // Native blit: row copies / key skip / alpha blend in C.
+            memory.blit565(
+                dstSurf.dataAddr, dstSurf.w, srcData, srcW,
+                stX, stY, srcX0, srcY0, bw, bh,
+                if (srcTrans >= 0) srcTrans and 0xFFFF else -1, alpha
+            )
+        } else {
+            genericBlit(dstSurf, srcData, srcW, srcH, srcFmt, srcTrans, stX, stY, srcX0, srcY0, bw, bh, alpha)
         }
-        if (width <= 0 || height <= 0) return
-        // Native blit: row copies / key skip / alpha blend in C.
-        memory.blit565(
-            dstPtr, dstW, srcPtr, srcStride, dx, dy, sx, sy, width, height,
-            colorKey?.let { it and 0xFFFF } ?: -1, alpha
-        )
+    }
+
+    // ---- format-converting blit (port of MREmu Blt.cpp master_blt/blend_rgba) ----
+
+    private fun colorBytesPerPixel(fmt: Int): Int = when (fmt) {
+        0 -> 2
+        1 -> 3
+        else -> 4
+    }
+
+    /** Packed RGBA (r | g<<8 | b<<16 | a<<24); transparent reads as 0. */
+    private fun readColorAt(row: ByteArray, col: Int, fmt: Int, transColor: Int): Int {
+        return when (fmt) {
+            0 -> {
+                val v = (row[col * 2].toInt() and 0xFF) or ((row[col * 2 + 1].toInt() and 0xFF) shl 8)
+                if (v == (transColor and 0xFFFF)) {
+                    0
+                } else {
+                    // argbFrom565 is AARRGGBB; repack to RGBA byte order.
+                    val argb = argbFrom565(v)
+                    ((argb ushr 16) and 0xFF) or
+                        (((argb ushr 8) and 0xFF) shl 8) or
+                        ((argb and 0xFF) shl 16) or (0xFF shl 24)
+                }
+            }
+            1 -> {
+                val r = row[col * 3].toInt() and 0xFF
+                val g = row[col * 3 + 1].toInt() and 0xFF
+                val b = row[col * 3 + 2].toInt() and 0xFF
+                val c = r or (g shl 8) or (b shl 16)
+                if (c == transColor) 0 else (0xFF shl 24) or c
+            }
+            else -> {
+                (row[col * 4].toInt() and 0xFF) or
+                    ((row[col * 4 + 1].toInt() and 0xFF) shl 8) or
+                    ((row[col * 4 + 2].toInt() and 0xFF) shl 16) or
+                    ((row[col * 4 + 3].toInt() and 0xFF) shl 24)
+            }
+        }
+    }
+
+    private fun writeColorAt(row: ByteArray, col: Int, fmt: Int, transColor: Int, packed: Int) {
+        val r = packed and 0xFF
+        val g = (packed ushr 8) and 0xFF
+        val b = (packed ushr 16) and 0xFF
+        val a = (packed ushr 24) and 0xFF
+        when (fmt) {
+            0 -> {
+                val v = if (a == 0 && transColor != -1) transColor and 0xFFFF else rgb565(r, g, b)
+                row[col * 2] = v.toByte()
+                row[col * 2 + 1] = (v ushr 8).toByte()
+            }
+            1 -> {
+                if (a == 0 && transColor != -1) {
+                    row[col * 3] = transColor.toByte()
+                    row[col * 3 + 1] = (transColor ushr 8).toByte()
+                    row[col * 3 + 2] = (transColor ushr 16).toByte()
+                } else {
+                    row[col * 3] = r.toByte()
+                    row[col * 3 + 1] = g.toByte()
+                    row[col * 3 + 2] = b.toByte()
+                }
+            }
+            else -> {
+                row[col * 4] = r.toByte()
+                row[col * 4 + 1] = g.toByte()
+                row[col * 4 + 2] = b.toByte()
+                row[col * 4 + 3] = a.toByte()
+            }
+        }
+    }
+
+    /** MREmu blend_rgba: src-over with optional global alpha / PARGB source. */
+    private fun blendRgba(src: Int, dst: Int, globalAlpha: Int, hasGlobalAlpha: Boolean, srcPARGB: Boolean): Int {
+        var sr = src and 0xFF
+        var sg = (src ushr 8) and 0xFF
+        var sb = (src ushr 16) and 0xFF
+        var sa = (src ushr 24) and 0xFF
+        if (hasGlobalAlpha) {
+            sa = sa * globalAlpha / 255
+            if (srcPARGB) {
+                sr = sr * globalAlpha / 255
+                sg = sg * globalAlpha / 255
+                sb = sb * globalAlpha / 255
+            }
+        }
+        if (sa == 0) return dst
+        if (sa == 255) return src
+        var spr = sr
+        var spg = sg
+        var spb = sb
+        if (!srcPARGB) {
+            spr = sr * sa / 255
+            spg = sg * sa / 255
+            spb = sb * sa / 255
+        }
+        val dr = dst and 0xFF
+        val dg = (dst ushr 8) and 0xFF
+        val db = (dst ushr 16) and 0xFF
+        val da = (dst ushr 24) and 0xFF
+        if (da == 255) {
+            val inv = 255 - sa
+            return (0xFF shl 24) or (spr + dr * inv / 255) or
+                (((spg + dg * inv / 255) and 0xFF) shl 8) or
+                (((spb + db * inv / 255) and 0xFF) shl 16)
+        }
+        val oa = sa + da * (255 - sa) / 255
+        if (oa == 0) return 0
+        val inv = 255 - sa
+        val r = (spr * 255 + dr * da * inv / 255) / oa
+        val g = (spg * 255 + dg * da * inv / 255) / oa
+        val b = (spb * 255 + db * da * inv / 255) / oa
+        return (oa shl 24) or (r and 0xFF) or ((g and 0xFF) shl 8) or ((b and 0xFF) shl 16)
+    }
+
+    private fun genericBlit(
+        dstSurf: Surface, srcData: Int, srcW: Int, srcH: Int, srcFmt: Int, srcTrans: Int,
+        stX: Int, stY: Int, srcX0: Int, srcY0: Int, bw: Int, bh: Int, alpha: Int
+    ) {
+        val sbpp = colorBytesPerPixel(srcFmt)
+        val dbpp = colorBytesPerPixel(dstSurf.format)
+        val dstTrans = if (dstSurf.transFlag) dstSurf.transColor else -1
+        val ga = alpha.coerceIn(0, 255)
+        val hasAlpha = ga != 255
+        var row = 0
+        while (row < bh) {
+            val srcRowAddr = srcData + ((srcY0 + row) * srcW + srcX0) * sbpp
+            val srcRow = memory.readBytes(srcRowAddr, bw * sbpp)
+            val dstRowAddr = dstSurf.dataAddr + ((stY + row) * dstSurf.w + stX) * dbpp
+            val dstRow = memory.readBytes(dstRowAddr, bw * dbpp)
+            var col = 0
+            while (col < bw) {
+                val s = readColorAt(srcRow, col, srcFmt, srcTrans)
+                val d = readColorAt(dstRow, col, dstSurf.format, dstTrans)
+                val bl = blendRgba(s, d, ga, hasAlpha, srcFmt == 3)
+                writeColorAt(dstRow, col, dstSurf.format, dstTrans, bl)
+                col++
+            }
+            memory.writeBytes(dstRowAddr, dstRow)
+            row++
+        }
+        dstSurf.layer?.let { pullLayerPixels(it) }
     }
 
     private fun guestRect(
@@ -1307,169 +1950,291 @@ class MreMachine(
         color: Int, fill: Boolean, radiusIn: Int
     ) {
         if (w <= 0 || h <= 0) return
-        val handleForm = ul(buffer) < SURFACE_HANDLE_LIMIT.toLong()
-        val ownerLayer: Layer? = if (handleForm) {
-            layerByHandle(buffer)
-        } else {
-            layers.firstOrNull { it.guestBuf == buffer }
-        }
-        if (handleForm && ownerLayer == null) return
-        val imageExt = imageSurfaceExtent(buffer)
-        val ptr: Int
-        val surfW: Int
-        val surfH: Int
-        if (ownerLayer != null) {
-            ptr = ownerLayer.guestBuf
-            surfW = ownerLayer.w
-            surfH = ownerLayer.h
-        } else if (imageExt != null) {
-            ptr = imageExt.first
-            surfW = imageExt.second
-            surfH = imageExt.third
-        } else {
-            ptr = buffer
-            surfW = screenW
-            surfH = screenH
-        }
-        val radius = radiusIn.coerceIn(0, minOf(w, h) / 2)
-        fun insideCorner(edgeX: Int, edgeY: Int, r: Int): Boolean {
-            val rr = maxOf(r - 1, 0)
-            val dx = maxOf(rr - edgeX, 0)
-            val dy = maxOf(rr - edgeY, 0)
-            return dx * dx + dy * dy <= rr * rr
-        }
-        if (fill && radius == 0) {
-            // Solid fill: bulk shadow fill for layers, one native call for
-            // raw guest surfaces — never a per-pixel loop.
-            val fx0 = maxOf(x, 0)
-            val fy0 = maxOf(y, 0)
-            val fx1 = minOf(x + w, surfW)
-            val fy1 = minOf(y + h, surfH)
-            if (fx1 > fx0 && fy1 > fy0) {
-                if (ownerLayer != null) {
-                    pullLayerPixels(ownerLayer)
-                    fillLayerRect(ownerLayer, fx0, fy0, fx1, fy1, color)
-                } else if (ptr != 0) {
-                    memory.fill565(ptr, surfW, fx0, fy0, fx1 - fx0, fy1 - fy0, color and 0xFFFF)
-                }
-            }
+        val surf = resolveSurface(buffer)
+            ?: Surface(buffer, screenW, screenH, 0, false, -1, null, null)
+        if (surf.dataAddr == 0) return
+        if (radiusIn > 0) {
+            roundRectSurface(surf, x, y, w, h, radiusIn, color, fill)
             return
         }
-        val y0 = maxOf(y, 0)
-        val y1 = minOf(y + h, surfH)
-        var py = y0
-        while (py < y1) {
-            val edgeY = minOf(py - y, y + h - 1 - py)
-            val x0 = maxOf(x, 0)
-            val x1 = minOf(x + w, surfW)
-            var px = x0
-            while (px < x1) {
-                val edgeX = minOf(px - x, x + w - 1 - px)
-                if (insideCorner(edgeX, edgeY, radius) &&
-                    (fill || edgeX == 0 || edgeY == 0 ||
-                        !insideCorner(edgeX - 1, edgeY - 1, radius - 1))
-                ) {
-                    if (ownerLayer != null) {
-                        putPixel(ownerLayer, px, py, color)
-                    } else if (ptr != 0) {
-                        memory.write16(ptr + (py * surfW + px) * 2, color)
-                    }
+        val b = clipBox(surf, x, y, x + w, y + h)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        pullSurface(surf)
+        if (fill) {
+            surfFillRect(surf, b[0], b[1], b[2], b[3], color)
+        } else {
+            // MREmu vm_graphic_rect: four edges inside the clipped box.
+            if (x >= b[0] && x < b[2]) surfFillRect(surf, x, b[1], x + 1, b[3], color)
+            val xr = x + w - 1
+            if (xr >= b[0] && xr < b[2]) surfFillRect(surf, xr, b[1], xr + 1, b[3], color)
+            if (y >= b[1] && y < b[3]) surfFillRect(surf, b[0], y, b[2], y + 1, color)
+            val yb = y + h - 1
+            if (yb >= b[1] && yb < b[3]) surfFillRect(surf, b[0], yb, b[2], yb + 1, color)
+        }
+    }
+
+    /** MREmu vm_graphic_fill_rect: border in lineColor, interior backColor. */
+    private fun fillRectTwoColors(surf: Surface, x: Int, y: Int, w: Int, h: Int, lineColor: Int, backColor: Int) {
+        if (w <= 0 || h <= 0) return
+        val b = clipBox(surf, x, y, x + w, y + h)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        pullSurface(surf)
+        surfFillRect(surf, b[0], b[1], b[2], b[3], backColor)
+        if (lineColor == backColor) return
+        if (x >= b[0] && x < b[2]) surfFillRect(surf, x, b[1], x + 1, b[3], lineColor)
+        val xr = x + w - 1
+        if (xr >= b[0] && xr < b[2]) surfFillRect(surf, xr, b[1], xr + 1, b[3], lineColor)
+        if (y >= b[1] && y < b[3]) surfFillRect(surf, b[0], y, b[2], y + 1, lineColor)
+        val yb = y + h - 1
+        if (yb >= b[1] && yb < b[3]) surfFillRect(surf, b[0], yb, b[2], yb + 1, lineColor)
+    }
+
+    private fun onRound(dx: Int, dy: Int, r: Int): Boolean {
+        if (dx < 0 || dy < 0) return false
+        if (dx >= r || dy >= r) return false
+        val cx = r - dx
+        val cy = r - dy
+        val cr = cx * cx + cy * cy
+        return cr < r * r && cr > (r - 1) * (r - 1)
+    }
+
+    private fun inRound(dx: Int, dy: Int, r: Int): Boolean {
+        if (dx < 0 || dy < 0) return false
+        if (dx >= r || dy >= r) return true
+        val cx = r - dx
+        val cy = r - dy
+        return cx * cx + cy * cy < r * r
+    }
+
+    private fun roundRectSurface(surf: Surface, x: Int, y: Int, w: Int, h: Int, radiusIn: Int, color: Int, fill: Boolean) {
+        if (w <= 0 || h <= 0) return
+        val b = clipBox(surf, x, y, x + w, y + h)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        val r = minOf(radiusIn, minOf(w, h) / 2).coerceAtLeast(0)
+        pullSurface(surf)
+        var sy = b[1]
+        while (sy < b[3]) {
+            var sx = b[0]
+            while (sx < b[2]) {
+                val dx1 = sx - x
+                val dx2 = x + w - 1 - sx
+                val dy1 = sy - y
+                val dy2 = y + h - 1 - sy
+                val draw = if (fill) {
+                    inRound(dx1, dy1, r) && inRound(dx2, dy1, r) &&
+                        inRound(dx1, dy2, r) && inRound(dx2, dy2, r)
+                } else {
+                    onRound(dx1, dy1, r) || onRound(dx2, dy1, r) ||
+                        onRound(dx1, dy2, r) || onRound(dx2, dy2, r) ||
+                        (dx1 >= r && dx2 >= r && (dy1 == 0 || dy2 == 0)) ||
+                        (dy1 >= r && dy2 >= r && (dx1 == 0 || dx2 == 0))
                 }
-                px++
+                if (draw) surfPixel(surf, sx, sy, color)
+                sx++
             }
-            py++
+            sy++
         }
     }
 
     private fun drawLegacyLine(buffer: Int, x1: Int, y1: Int, x2: Int, y2: Int, color: Int) {
-        if (buffer == 0) {
-            ensurePrimaryCanvas()
-            val layer = layerByHandle(activeLayer) ?: return
-            lineOnLayer(layer, x1, y1, x2, y2, color)
-            return
+        val surf = if (buffer == 0) {
+            oldStyleSurface()
+        } else {
+            resolveSurface(buffer) ?: Surface(buffer, screenW, screenH, 0, false, -1, null, null)
         }
-        val (ptr, surfW, surfH) = surfaceExtent(buffer) ?: Triple(buffer, screenW, screenH)
-        if (ptr == 0) return
-        bresenham(x1, y1, x2, y2) { px, py ->
-            if (px in 0 until surfW && py in 0 until surfH) {
-                memory.write16(ptr + (py * surfW + px) * 2, color)
-            }
-        }
+        if (surf == null || surf.dataAddr == 0) return
+        lineSurface(surf, x1, y1, x2, y2, color)
     }
 
     private fun lineOnLayer(layer: Layer, x1: Int, y1: Int, x2: Int, y2: Int, color: Int) {
-        bresenham(x1, y1, x2, y2) { px, py -> putPixel(layer, px, py, color) }
+        lineSurface(Surface(layer.guestBuf, layer.w, layer.h, 0, false, -1, layer, null), x1, y1, x2, y2, color)
     }
 
-    private inline fun bresenham(x1: Int, y1: Int, x2: Int, y2: Int, plot: (Int, Int) -> Unit) {
-        val dx = kotlin.math.abs(x2 - x1)
-        val dy = -kotlin.math.abs(y2 - y1)
-        val sx = if (x1 < x2) 1 else -1
-        val sy = if (y1 < y2) 1 else -1
-        var px = x1
-        var py = y1
-        var err = dx + dy
-        while (true) {
-            plot(px, py)
-            if (px == x2 && py == y2) break
-            val e2 = 2 * err
-            if (e2 >= dy) { err += dy; px += sx }
-            if (e2 <= dx) { err += dx; py += sy }
+    /** MREmu vm_graphic_line: dominant-axis interpolation inside the clipped box. */
+    private fun lineSurface(surf: Surface, x0In: Int, y0In: Int, x1In: Int, y1In: Int, color: Int) {
+        var x0 = x0In
+        var y0 = y0In
+        var x1 = x1In
+        var y1 = y1In
+        val b = clipBox(surf, 0, 0, surf.w, surf.h)
+        if (x0 == x1 && y0 == y1) {
+            if (x0 in b[0] until b[2] && y0 in b[1] until b[3]) {
+                pullSurface(surf)
+                surfPixel(surf, x0, y0, color)
+            }
+            return
+        }
+        pullSurface(surf)
+        if (kotlin.math.abs(x1 - x0) >= kotlin.math.abs(y1 - y0)) {
+            if (x0 > x1) {
+                val tx = x0; x0 = x1; x1 = tx
+                val ty = y0; y0 = y1; y1 = ty
+            }
+            val stX = maxOf(b[0], x0)
+            val enX = minOf(b[2], x1 + 1)
+            val stY = maxOf(b[1], minOf(y0, y1))
+            val enY = minOf(b[3], maxOf(y0, y1) + 1)
+            var x = stX
+            while (x < enX) {
+                val y = y1 - (x1 - x) * (y1 - y0) / (x1 - x0)
+                if (y in stY until enY) surfPixel(surf, x, y, color)
+                x++
+            }
+        } else {
+            if (y0 > y1) {
+                val tx = x0; x0 = x1; x1 = tx
+                val ty = y0; y0 = y1; y1 = ty
+            }
+            val stX = maxOf(b[0], minOf(x0, x1))
+            val enX = minOf(b[2], maxOf(x0, x1) + 1)
+            val stY = maxOf(b[1], y0)
+            val enY = minOf(b[3], y1 + 1)
+            var y = stY
+            while (y < enY) {
+                val x = x1 - (y1 - y) * (x1 - x0) / (y1 - y0)
+                if (x in stX until enX) surfPixel(surf, x, y, color)
+                y++
+            }
         }
     }
 
     private fun ellipseOnLayer(layer: Layer, x: Int, y: Int, w: Int, h: Int, color: Int) {
+        fillEllipseSurface(Surface(layer.guestBuf, layer.w, layer.h, 0, false, -1, layer, null), x, y, w, h, color)
+    }
+
+    /** MREmu vm_graphic_fill_ellipse: implicit-equation row spans. */
+    private fun fillEllipseSurface(surf: Surface, x: Int, y: Int, w: Int, h: Int, color: Int) {
         if (w <= 0 || h <= 0) return
-        pullLayerPixels(layer)
-        val cx = x + w / 2.0f
-        val cy = y + h / 2.0f
-        val rx = w / 2.0f
-        val ry = h / 2.0f
-        var py = maxOf(y, 0)
-        val yEnd = minOf(y + h, layer.h)
-        while (py < yEnd) {
-            val dyn = (py + 0.5f - cy) / ry
-            val span = 1.0f - dyn * dyn
-            if (span >= 0f) {
-                val half = rx * kotlin.math.sqrt(span)
-                val left = ((cx - half).roundToInt()).coerceAtLeast(maxOf(x, 0))
-                val right = ((cx + half).roundToInt()).coerceAtMost(minOf(x + w, layer.w))
-                if (right > left) {
-                    fillLayerRect(layer, left, py, right, py + 1, color)
+        val b = clipBox(surf, x, y, x + w, y + h)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        pullSurface(surf)
+        val rx = w.toLong()
+        val ry = h.toLong()
+        val rxSq = rx * rx
+        val prod = rxSq * ry * ry
+        var sy = b[1]
+        while (sy < b[3]) {
+            val dy = 2L * sy + 1L - 2L * y - h
+            val rem = prod - dy * dy * rxSq
+            if (rem >= 0) {
+                val limit = kotlin.math.floor(kotlin.math.sqrt(rem.toDouble()) / ry.toDouble()).toLong()
+                val c = 2L * x + w - 1L
+                val lo = maxOf(-Math.floorDiv(-(c - limit), 2L), b[0].toLong())
+                val hi = minOf(Math.floorDiv(c + limit, 2L) + 1L, b[2].toLong())
+                if (hi > lo) {
+                    surfFillRect(surf, lo.toInt(), sy, hi.toInt(), sy + 1, color)
                 }
             }
-            py++
+            sy++
         }
+    }
+
+    /** MREmu vm_graphic_ellipse outline (integer ellipse walk). */
+    private fun ellipseOutlineSurface(surf: Surface, x: Int, y: Int, w: Int, h: Int, color: Int) {
+        if (w <= 0 || h <= 0) return
+        val b = clipBox(surf, x, y, x + w, y + h)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        pullSurface(surf)
+        fun plot(px: Int, py: Int) {
+            if (px in b[0] until b[2] && py in b[1] until b[3]) surfPixel(surf, px, py, color)
+        }
+        var x0 = x
+        var y0 = y
+        var x1 = x + w - 1
+        var y1 = y + h - 1
+        var a = kotlin.math.abs(x1 - x0).toLong()
+        val bb = kotlin.math.abs(y1 - y0).toLong()
+        var b1 = bb and 1L
+        var dx = 4L * (1L - a) * bb * bb
+        var dy = 4L * (b1 + 1L) * a * a
+        var err = dx + dy + b1 * a * a
+        if (x0 > x1) {
+            x0 = x1
+            x1 = (x1 + a).toInt()
+        }
+        if (y0 > y1) y0 = y1
+        y0 += ((bb + 1L) / 2L).toInt()
+        y1 = y0 - b1.toInt()
+        a *= 8L * a
+        b1 = 8L * bb * bb
+        do {
+            plot(x1, y0)
+            plot(x0, y0)
+            plot(x0, y1)
+            plot(x1, y1)
+            val e2 = 2L * err
+            if (e2 <= dy) {
+                y0++
+                y1--
+                err += dy
+                dy += a
+            }
+            if (e2 >= dx || 2L * err > dy) {
+                x0++
+                x1--
+                err += dx
+                dx += b1
+            }
+        } while (x0 <= x1)
+        while (y0.toLong() - y1.toLong() < bb) {
+            plot(x0 - 1, y0)
+            plot(x1 + 1, y0)
+            y0++
+            plot(x0 - 1, y1)
+            plot(x1 + 1, y1)
+            y1--
+        }
+    }
+
+    private fun isPointInPath(x: Int, y: Int, points: List<Pair<Int, Int>>): Boolean {
+        var j = points.size - 1
+        var c = false
+        for (i in points.indices) {
+            val pi = points[i]
+            val pj = points[j]
+            if (x == pi.first && y == pi.second) return true
+            if ((pi.second > y) != (pj.second > y)) {
+                val slope = (x - pi.first) * (pj.second - pi.second) -
+                    (pj.first - pi.first) * (y - pi.second)
+                if (slope == 0) return true
+                if ((slope < 0) != (pj.second < pi.second)) c = !c
+            }
+            j = i
+        }
+        return c
     }
 
     private fun fillPolygonOnLayer(layer: Layer, points: List<Pair<Int, Int>>, color: Int) {
         if (points.size < 3) return
-        pullLayerPixels(layer)
-        val top = maxOf(points.minOf { it.second }, 0)
-        val bottom = minOf(points.maxOf { it.second }, layer.h - 1)
-        var y = top
-        while (y <= bottom) {
-            val crossings = mutableListOf<Float>()
-            for (index in points.indices) {
-                val (x0, y0) = points[index]
-                val (x1, y1) = points[(index + 1) % points.size]
-                if (y0 == y1) continue
-                val inside = (y >= y0 && y < y1) || (y >= y1 && y < y0)
-                if (!inside) continue
-                val t = (y - y0).toFloat() / (y1 - y0).toFloat()
-                crossings.add(x0 + t * (x1 - x0))
-            }
-            crossings.sort()
-            var i = 0
-            while (i + 1 < crossings.size) {
-                val start = crossings[i].roundToInt().coerceAtLeast(0)
-                val end = crossings[i + 1].roundToInt().coerceAtMost(layer.w)
-                if (end > start) {
-                    fillLayerRect(layer, start, y, end, y + 1, color)
+        val surf = Surface(layer.guestBuf, layer.w, layer.h, 0, false, -1, layer, null)
+        var minX = Int.MAX_VALUE
+        var minY = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var maxY = Int.MIN_VALUE
+        for (pt in points) {
+            if (pt.first < minX) minX = pt.first
+            if (pt.second < minY) minY = pt.second
+            if (pt.first > maxX) maxX = pt.first
+            if (pt.second > maxY) maxY = pt.second
+        }
+        val b = clipBox(surf, minX, minY, maxX + 1, maxY + 1)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        pullSurface(surf)
+        var sy = b[1]
+        while (sy < b[3]) {
+            var runStart = -1
+            var sx = b[0]
+            while (sx < b[2]) {
+                val inside = isPointInPath(sx, sy, points)
+                if (inside && runStart < 0) runStart = sx
+                if (!inside && runStart >= 0) {
+                    surfFillRect(surf, runStart, sy, sx, sy + 1, color)
+                    runStart = -1
                 }
-                i += 2
+                sx++
             }
-            y++
+            if (runStart >= 0) surfFillRect(surf, runStart, sy, b[2], sy + 1, color)
+            sy++
         }
     }
 
@@ -1480,11 +2245,14 @@ class MreMachine(
             val bv = (b ushr shift) and mask
             return ((av + (bv - av) * t).roundToInt() and mask) shl shift
         }
-        var py = maxOf(y, 0)
-        val yEnd = minOf(y + h, layer.h)
+        val gsurf = Surface(layer.guestBuf, layer.w, layer.h, 0, false, -1, layer, null)
+        val gb = clipBox(gsurf, x, y, x + w, y + h)
+        pullSurface(gsurf)
+        var py = gb[1]
+        val yEnd = gb[3]
         while (py < yEnd) {
-            var px = maxOf(x, 0)
-            val xEnd = minOf(x + w, layer.w)
+            var px = gb[0]
+            val xEnd = gb[2]
             while (px < xEnd) {
                 val t = if (vertical) {
                     if (h <= 1) 0f else (py - y).toFloat() / (h - 1)
@@ -1532,42 +2300,79 @@ class MreMachine(
         if (activeLayer >= layers.size) activeLayer = maxOf(0, layers.size - 1)
     }
 
-    private fun transformCanvas(dst: Int, x: Int, y: Int, src: Int, rotate: Boolean, mode: Int) {
-        val (srcPtr, sw, sh) = surfaceExtent(src) ?: Triple(src, screenW, screenH)
-        if (srcPtr == 0 || sw <= 0 || sh <= 0) return
-        val srcPixels = ShortArray(sw * sh)
-        val bytes = memory.readBytes(srcPtr, sw * sh * 2)
-        var i = 0
-        while (i < srcPixels.size) {
-            srcPixels[i] = ((bytes[i * 2].toInt() and 0xFF) or ((bytes[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
-            i++
+    private fun transformCanvas(dst: Int, x: Int, y: Int, src: Int, rotate: Boolean, mode: Int, frameIndex: Int = 0) {
+        if (dst == 0 || src == 0) return
+        // Source frame (MREmu vm_graphic_rotate/mirror via master_blt).
+        var srcData: Int
+        var srcW: Int
+        var srcH: Int
+        var srcFmt = 0
+        var srcTrans = -1
+        val sig = findCanvasSignature(src)
+        val frame = if (sig != 0) canvasFrame(sig, frameIndex) else null
+        if (sig != 0 && frame != null) {
+            srcData = frame.dataAddr
+            srcW = frame.width
+            srcH = frame.height
+            srcFmt = memory.read8(sig + 11)
+            if (frame.flag != 0) srcTrans = frame.transColor
+        } else {
+            val ss = resolveSurfaceOrRaw(src) ?: return
+            srcData = ss.dataAddr
+            srcW = ss.w
+            srcH = ss.h
+            srcFmt = ss.format
+            if (ss.transFlag) srcTrans = ss.transColor
         }
-        val (dstPtr, dstW, dstH) = surfaceExtent(dst) ?: Triple(dst, screenW, screenH)
-        if (dstPtr == 0) return
-        // Map each destination pixel back to its source pixel.
-        val dw = if (rotate && (mode == 0 || mode == 2)) sh else sw
-        val dh = if (rotate && (mode == 0 || mode == 2)) sw else sh
-        var dy = 0
-        while (dy < dh) {
-            var dx = 0
-            while (dx < dw) {
-                val (sx, sy) = when {
-                    !rotate && mode == 0 -> Pair(sw - 1 - dx, dy) // mirror horizontal
-                    !rotate -> Pair(dx, sh - 1 - dy) // mirror vertical
-                    mode == 0 -> Pair(dy, sh - 1 - dx) // rotate 90 CW
-                    mode == 1 -> Pair(sw - 1 - dx, sh - 1 - dy) // 180
-                    mode == 2 -> Pair(sw - 1 - dy, dx) // rotate 270 CW
-                    else -> Pair(dx, dy)
+        if (srcData == 0 || srcW <= 0 || srcH <= 0) return
+        val dstSurf = resolveSurface(dst)
+            ?: Surface(dst, screenW, screenH, 0, false, -1, null, null)
+        if (dstSurf.dataAddr == 0) return
+        val swapDims = rotate && (mode == 0 || mode == 2)
+        val outW = if (swapDims) srcH else srcW
+        val outH = if (swapDims) srcW else srcH
+        val b = clipBox(dstSurf, x, y, x + outW, y + outH)
+        if (b[2] <= b[0] || b[3] <= b[1]) return
+        val both565 = dstSurf.format == 0 && srcFmt == 0
+        val dstTrans = if (dstSurf.transFlag) dstSurf.transColor else -1
+        val sbpp = colorBytesPerPixel(srcFmt)
+        val dbpp = colorBytesPerPixel(dstSurf.format)
+        var sy = b[1]
+        while (sy < b[3]) {
+            var sx = b[0]
+            while (sx < b[2]) {
+                val dxr = sx - x
+                val dyr = sy - y
+                val (srcX, srcY) = when {
+                    rotate && mode == 0 -> Pair(dyr, srcH - 1 - dxr) // 90 CW
+                    rotate && mode == 1 -> Pair(srcW - 1 - dxr, srcH - 1 - dyr) // 180
+                    rotate && mode == 2 -> Pair(srcW - 1 - dyr, dxr) // 270 CW
+                    rotate -> Pair(dxr, dyr)
+                    mode == 0 -> Pair(srcW - 1 - dxr, dyr) // mirror X
+                    else -> Pair(dxr, srcH - 1 - dyr) // mirror Y
                 }
-                val px = x + dx
-                val py = y + dy
-                if (px in 0 until dstW && py in 0 until dstH && sx in 0 until sw && sy in 0 until sh) {
-                    memory.write16(dstPtr + (py * dstW + px) * 2, srcPixels[sy * sw + sx].toInt() and 0xFFFF)
+                if (srcX in 0 until srcW && srcY in 0 until srcH) {
+                    if (both565) {
+                        val v = memory.read16(srcData + (srcY * srcW + srcX) * 2)
+                        if (srcTrans < 0 || v != (srcTrans and 0xFFFF)) {
+                            memory.write16(dstSurf.dataAddr + (sy * dstSurf.w + sx) * 2, v)
+                        }
+                    } else {
+                        val sRow = memory.readBytes(srcData + (srcY * srcW + srcX) * sbpp, sbpp)
+                        val dRow = memory.readBytes(dstSurf.dataAddr + (sy * dstSurf.w + sx) * dbpp, dbpp)
+                        val sc = readColorAt(sRow, 0, srcFmt, srcTrans)
+                        val dc = readColorAt(dRow, 0, dstSurf.format, dstTrans)
+                        val bl = blendRgba(sc, dc, 255, false, srcFmt == 3)
+                        val out = ByteArray(dbpp)
+                        writeColorAt(out, 0, dstSurf.format, dstTrans, bl)
+                        memory.writeBytes(dstSurf.dataAddr + (sy * dstSurf.w + sx) * dbpp, out)
+                    }
                 }
-                dx++
+                sx++
             }
-            dy++
+            sy++
         }
+        if (!both565) dstSurf.layer?.let { pullLayerPixels(it) }
     }
 
     private fun mirrorBlt(dst: Int, dx: Int, dy: Int, src: Int, w: Int, h: Int) {
@@ -1675,11 +2480,6 @@ class MreMachine(
     /** Paint [text] on the layer/raw buffer named by [buffer] (draw_text_at semantics). */
     private fun drawTextAt(buffer: Int, text: String, x: Int, y: Int, color565: Int) {
         if (text.isEmpty()) return
-        val clip = textClip
-        fun clipped(px: Int, py: Int): Boolean {
-            if (clip == null) return false
-            return px < clip[0] || py < clip[1] || px >= clip[2] || py >= clip[3]
-        }
         val (w, h, pix) = renderTextMask(text)
         val layer: Layer?
         if (ul(buffer) < SURFACE_HANDLE_LIMIT.toLong()) {
@@ -1694,20 +2494,52 @@ class MreMachine(
                 it.guestBuf == buffer || it.guestBuf + VM_CANVAS_DATA_OFFSET == buffer
             }
         }
+        // Effective clip: text clip (exclusive x2/y2) intersected with the
+        // global clip and the layer clip (both inclusive right/bottom) —
+        // MREmu vm_graphic_textout intersects all active clips.
+        val gc = globalClip
+        val lc = layer?.clip
+        fun clipped(px: Int, py: Int): Boolean {
+            val clip = textClip
+            if (clip != null && (px < clip[0] || py < clip[1] || px >= clip[2] || py >= clip[3])) return true
+            if (gc.flag && (px < gc.x1 || py < gc.y1 || px > gc.x2 || py > gc.y2)) return true
+            if (lc != null && lc.flag && (px < lc.x1 || py < lc.y1 || px > lc.x2 || py > lc.y2)) return true
+            return false
+        }
         if (layer == null) {
             if (buffer == 0) return
-            // Unknown block: clip against the screen stride, like the firmware blitter.
+            // Buffer form: frame/format aware surface (MREmu textout into the
+            // destination canvas frame 0).
+            val surf = resolveSurfaceOrRaw(buffer) ?: return
+            val b = clipBox(surf, x, y, x + w, y + h)
+            if (b[2] <= b[0] || b[3] <= b[1]) return
+            pullSurface(surf)
+            val r8 = ((color565 ushr 11) and 0x1F) * 255 / 31
+            val g8 = ((color565 ushr 5) and 0x3F) * 255 / 63
+            val b8 = (color565 and 0x1F) * 255 / 31
             var row = 0
             while (row < h) {
                 val py = y + row
-                if (py in 0 until screenH) {
+                if (py in b[1] until b[3]) {
                     var col = 0
                     while (col < w) {
                         val px = x + col
-                        if (px in 0 until screenW && !clipped(px, py) &&
+                        if (px in b[0] until b[2] && !clipped(px, py) &&
                             ((pix[row * w + col] ushr 24) and 0xFF) > 127
                         ) {
-                            memory.write16(buffer + (py * screenW + px) * 2, color565)
+                            if (surf.format == 0) {
+                                memory.write16(surf.dataAddr + (py * surf.w + px) * 2, color565)
+                            } else {
+                                val bpp = colorBytesPerPixel(surf.format)
+                                val cell = memory.readBytes(
+                                    surf.dataAddr + (py * surf.w + px) * bpp, bpp
+                                )
+                                writeColorAt(
+                                    cell, 0, surf.format, -1,
+                                    (r8 shl 24) or (g8 shl 16) or (b8 shl 8) or 0xFF
+                                )
+                                memory.writeBytes(surf.dataAddr + (py * surf.w + px) * bpp, cell)
+                            }
                         }
                         col++
                     }
@@ -1956,6 +2788,395 @@ class MreMachine(
         cpu.r[15] = if (cpu.thumb) value and 0xFFFFFFFE.toInt() else value and 0xFFFFFFFC.toInt()
     }
 
+    private fun bitstreamFreq(enumPending: Int): Int = when (enumPending) {
+        0 -> 8000
+        1 -> 11025
+        2 -> 16000
+        3 -> 22050
+        4 -> 24000
+        5 -> 32000
+        6 -> 44100
+        7 -> 48000
+        else -> -1
+    }
+
+    private fun bitstreamTrackFor(rate: Int, channels: Int): AudioTrack? {
+        return try {
+            val chMask = if (channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val enc = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioTrack.getMinBufferSize(rate, chMask, enc)
+            if (minBuf < 0) return null
+            val bufSize = maxOf(minBuf, rate * channels * 2 / 5)
+            val at = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(rate)
+                        .setChannelMask(chMask)
+                        .setEncoding(enc)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufSize)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            if (at.state != AudioTrack.STATE_INITIALIZED) {
+                at.release()
+                return null
+            }
+            at.play()
+            at
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun ensureBitstreamThread() {
+        if (bitstreamThread?.isAlive == true) return
+        bitstreamRunning = true
+        val th = Thread {
+            var track: AudioTrack? = null
+            var trackKey = ""
+            while (bitstreamRunning) {
+                var chunk: ShortArray? = null
+                var mainBits: Bitstream? = null
+                synchronized(bitstreamLock) {
+                    if (bitstreams.isEmpty()) {
+                        try {
+                            bitstreamLock.wait(50L)
+                        } catch (e: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    } else {
+                        mainBits = bitstreams.values.firstOrNull { it.dataSizeSamples > 0 && !it.finished }
+                            ?: bitstreams.values.firstOrNull { it.dataSizeSamples > 0 }
+                        if (mainBits != null) {
+                            val take = minOf(mainBits!!.dataSizeSamples, 2048)
+                            chunk = ShortArray(take)
+                            System.arraycopy(mainBits!!.buffer, 0, chunk, 0, take)
+                            val rem = mainBits!!.dataSizeSamples - take
+                            if (rem > 0) {
+                                System.arraycopy(mainBits!!.buffer, take, mainBits!!.buffer, 0, rem)
+                            }
+                            mainBits!!.dataSizeSamples = rem
+                        }
+                    }
+                }
+                val mb = mainBits
+                if (chunk != null && mb != null) {
+                    val key = "${mb.rate}/${mb.channels}"
+                    if (trackKey != key) {
+                        try { track?.stop() } catch (e: Exception) { /* ignore */ }
+                        try { track?.release() } catch (e: Exception) { /* ignore */ }
+                        track = null
+                        trackKey = key
+                        track = bitstreamTrackFor(mb.rate, mb.channels)
+                    }
+                    val t = track
+                    if (t != null) {
+                        try {
+                            t.setVolume((bitstreamVolume6 * 100 / 6) / 100f)
+                        } catch (e: Exception) { /* ignore */ }
+                        val data = chunk
+                        val cb = ByteArray(data.size * 2)
+                        var i = 0
+                        while (i < data.size) {
+                            val v = data[i].toInt()
+                            cb[i * 2] = v.toByte()
+                            cb[i * 2 + 1] = (v ushr 8).toByte()
+                            i++
+                        }
+                        var written = 0
+                        while (written < cb.size) {
+                            val n = t.write(cb, written, cb.size - written)
+                            if (n <= 0) break
+                            written += n
+                        }
+                    }
+                } else {
+                    try {
+                        Thread.sleep(10L)
+                    } catch (e: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        break
+                    }
+                }
+            }
+            try { track?.stop() } catch (e: Exception) { /* ignore */ }
+            try { track?.release() } catch (e: Exception) { /* ignore */ }
+        }
+        th.name = "halah-bitstream"
+        th.isDaemon = true
+        bitstreamThread = th
+        th.start()
+    }
+
+    private fun stopAllBitstreams() {
+        synchronized(bitstreamLock) {
+            bitstreams.clear()
+            bitstreamLock.notifyAll()
+        }
+    }
+
+    private fun bitstreamPutData(bs: Bitstream, addr: Int, len: Int) {
+        if (len <= 0) return
+        val bytes = memory.readBytes(addr, len)
+        synchronized(bitstreamLock) {
+            var i = 0
+            while (i + 1 < bytes.size) {
+                if (bs.dataSizeSamples >= bs.buffer.size) break
+                val v = (bytes[i].toInt() and 0xFF) or ((bytes[i + 1].toInt() and 0xFF) shl 8)
+                bs.buffer[bs.dataSizeSamples] = v.toShort()
+                bs.dataSizeSamples++
+                i += 2
+            }
+            bitstreamLock.notifyAll()
+        }
+    }
+
+    private fun bitstreamFreeSamples(bs: Bitstream): Int = bs.buffer.size - bs.dataSizeSamples
+
+    // ---------------- MREmu vm_res_* (mre-2.0 table), dyn_array, sockets ----------------
+
+    private fun resU32(b: ByteArray, at: Int): Int =
+        (b[at].toInt() and 0xFF) or ((b[at + 1].toInt() and 0xFF) shl 8) or
+            ((b[at + 2].toInt() and 0xFF) shl 16) or ((b[at + 3].toInt() and 0xFF) shl 24)
+
+    private fun ensureRes2Map() {
+        if (res2Parsed) return
+        res2Parsed = true
+        val entry = resourcesDir.entries.firstOrNull { it.name.equals("mre-2.0", true) } ?: return
+        val start = entry.offset
+        val end = start + entry.size
+        if (start < 0 || entry.size < 8 || end > resourceBytes.size) return
+        val ids = mutableListOf<Int>()
+        val offs = mutableListOf<Int>()
+        var pos = start
+        while (pos + 8 <= end) {
+            val id = resU32(resourceBytes, pos)
+            if (id == -1) break
+            ids.add(id)
+            offs.add(resU32(resourceBytes, pos + 4))
+            pos += 8
+        }
+        for (i in ids.indices) {
+            val rel = offs[i]
+            var abs = rel + resourceBias
+            var size = if (i + 1 < offs.size) offs[i + 1] - rel else entry.size - rel
+            if (abs < 0 || size < 0 || abs > resourceBytes.size || abs + size > resourceBytes.size) {
+                abs = rel
+                size = if (i + 1 < offs.size) offs[i + 1] - rel else (start + entry.size) - rel
+            }
+            if (abs < 0 || size < 0 || abs > resourceBytes.size || abs + size > resourceBytes.size) continue
+            res2Map[ids[i]] = intArrayOf(abs, size)
+        }
+    }
+
+    private fun res2Entry(id: Int): IntArray? {
+        ensureRes2Map()
+        return res2Map[id]
+    }
+
+    private fun resStringsDeinit() {
+        if (resStringsBlock != 0) {
+            guestFree(resStringsBlock)
+            resStringsBlock = 0
+        }
+        resStringsMap.clear()
+    }
+
+    /** MREmu vm_res_init_with_language (VM_RES_SUCCESS=0, NOT_FOUND=-3, OOM=-1). */
+    private fun resInitWithLanguage(language: Int): Int {
+        val e = res2Entry(language or 0xFFFF0000.toInt()) ?: return -3
+        val start = e[0]
+        val size = e[1]
+        if (size < 4) return -3
+        val count = resU32(resourceBytes, start)
+        if (count <= 0 || count > 1_000_000) return -3
+        val beg = 4 + 8 * count
+        if (beg >= size) return -3
+        val stringsSize = size - beg
+        resStringsDeinit()
+        val block = guestAlloc(stringsSize, apiScratchBase())
+        if (block == 0) return -1
+        memory.writeBytes(block, resourceBytes.copyOfRange(start + beg, start + size))
+        resStringsBlock = block
+        var i = 0
+        while (i < count) {
+            val id = resU32(resourceBytes, start + 4 + i * 8)
+            if (id == -1) break
+            val off = resU32(resourceBytes, start + 4 + i * 8 + 4)
+            val rel = off - beg
+            if (rel >= 0 && rel < stringsSize) resStringsMap[id] = block + rel
+            i++
+        }
+        return 0
+    }
+
+    private fun resGetImageCopy(id: Int): Int {
+        resAllocCache[id]?.let { return it }
+        val e = res2Entry(id) ?: return 0
+        val size = e[1]
+        if (size < 0) return 0
+        val ptr = guestAlloc(maxOf(size, 1), apiScratchBase())
+        if (ptr == 0) return 0
+        if (size > 0) memory.writeBytes(ptr, resourceBytes.copyOfRange(e[0], e[0] + size))
+        resAllocCache[id] = ptr
+        return ptr
+    }
+
+    private fun tcpConnect(host: String, port: Int, cb: Int): Int {
+        val handle = nextSockHandle++
+        val sock = Socket()
+        Thread {
+            try {
+                sock.connect(InetSocketAddress(host, port), 10000)
+                val st = TcpState(sock, cb, handle)
+                synchronized(tcpStates) { tcpStates[handle] = st }
+                if (cb != 0) pendingSockEvents.offer(Triple(cb, handle, 1))
+                startTcpReader(st)
+            } catch (e: UnknownHostException) {
+                try { sock.close() } catch (e2: Exception) { /* ignore */ }
+                if (cb != 0) pendingSockEvents.offer(Triple(cb, handle, 5))
+            } catch (e: Exception) {
+                try { sock.close() } catch (e2: Exception) { /* ignore */ }
+                if (cb != 0) pendingSockEvents.offer(Triple(cb, handle, 4))
+            }
+        }.apply {
+            isDaemon = true
+            name = "halah-tcp-connect"
+        }.start()
+        return handle
+    }
+
+    private fun startTcpReader(st: TcpState) {
+        Thread {
+            try {
+                val inp = st.socket.getInputStream()
+                val buf = ByteArray(4096)
+                while (!st.closed) {
+                    val n = inp.read(buf)
+                    if (n < 0) {
+                        st.eof = true
+                        if (st.cb != 0) pendingSockEvents.offer(Triple(st.cb, st.handle, 6))
+                        break
+                    }
+                    if (n == 0) continue
+                    val wasEmpty = st.inQueue.isEmpty()
+                    st.inQueue.offer(buf.copyOf(n))
+                    if (wasEmpty && st.cb != 0) pendingSockEvents.offer(Triple(st.cb, st.handle, 3))
+                }
+            } catch (e: Exception) {
+                if (!st.closed) {
+                    st.eof = true
+                    if (st.cb != 0) pendingSockEvents.offer(Triple(st.cb, st.handle, 4))
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "halah-tcp-read"
+        }.start()
+    }
+
+    private fun tcpRead(handle: Int, bufAddr: Int, len: Int): Int {
+        val st = synchronized(tcpStates) { tcpStates[handle] } ?: return -1
+        if (len <= 0) return 0
+        var copied = 0
+        while (copied < len) {
+            val head = st.inQueue.peek() ?: break
+            val avail = head.size - st.inOffset
+            if (avail <= 0) {
+                st.inQueue.poll()
+                st.inOffset = 0
+                continue
+            }
+            val take = minOf(avail, len - copied)
+            memory.writeBytes(bufAddr + copied, head.copyOfRange(st.inOffset, st.inOffset + take))
+            st.inOffset += take
+            copied += take
+            if (st.inOffset >= head.size) {
+                st.inQueue.poll()
+                st.inOffset = 0
+            }
+        }
+        if (copied > 0) return copied
+        return if (st.eof) -1 else 0
+    }
+
+    private fun udpCreate(port: Int, cb: Int): Int {
+        val ds = try {
+            DatagramSocket(port)
+        } catch (e: Exception) {
+            return -1
+        }
+        val handle = nextSockHandle++
+        udpSockets[handle] = ds
+        udpCallbacks[handle] = cb
+        Thread {
+            val buf = ByteArray(65507)
+            while (!ds.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    ds.receive(pkt)
+                } catch (e: Exception) {
+                    break
+                }
+                val data = pkt.data.copyOf(pkt.length)
+                val from = pkt.address?.hostAddress ?: ""
+                synchronized(udpPacketsLock) {
+                    udpPackets.getOrPut(handle) { mutableListOf() }.add(Triple(data, from, pkt.port))
+                }
+                if (cb != 0) pendingSockEvents.offer(Triple(cb, handle, 3))
+            }
+        }.apply {
+            isDaemon = true
+            name = "halah-udp-read"
+        }.start()
+        return handle
+    }
+
+    private fun udpRecvfrom(handle: Int, bufAddr: Int, len: Int, addrStruct: Int): Int {
+        if (!udpSockets.containsKey(handle)) return -1
+        val pkt = synchronized(udpPacketsLock) {
+            val list = udpPackets[handle]
+            if (list.isNullOrEmpty()) null else list.removeAt(0)
+        } ?: return 0
+        val data = pkt.first
+        val n = minOf(len, data.size)
+        if (n > 0 && bufAddr != 0) memory.writeBytes(bufAddr, data.copyOf(n))
+        if (addrStruct != 0) {
+            memory.write16(addrStruct, 4)
+            memory.write16(addrStruct + 2, pkt.third)
+            val ip = try {
+                InetAddress.getByName(pkt.second).address
+            } catch (e: Exception) {
+                ByteArray(4)
+            }
+            memory.writeBytes(addrStruct + 4, ip.copyOf(4))
+        }
+        return n
+    }
+
+    private fun udpSendto(handle: Int, bufAddr: Int, len: Int, addrStruct: Int): Int {
+        val ds = udpSockets[handle] ?: return -1
+        if (addrStruct == 0 || len < 0) return -1
+        val port = memory.read16(addrStruct + 2)
+        val ipBytes = memory.readBytes(addrStruct + 4, 4)
+        val data = if (len > 0) memory.readBytes(bufAddr, len) else ByteArray(0)
+        return try {
+            val ia = InetAddress.getByAddress(ipBytes)
+            ds.send(DatagramPacket(data, data.size, InetSocketAddress(ia, port)))
+            len
+        } catch (e: Exception) {
+            -1
+        }
+    }
+
     private fun handleApiTrap(slotOffset: Int) {
         val slot = slotOffset / 4
         val name = slotNames[slot] ?: "vm_unknown_$slot"
@@ -1987,7 +3208,8 @@ class MreMachine(
             callGuest(sysevtCb, MSG_CREATE, 0, 0)
             return
         }
-        if (sysevtCb != 0 && now - lastPaintAt >= 33) {
+        if (sysevtCb != 0 && (paintRequested || now - lastPaintAt >= 33)) {
+            paintRequested = false
             lastPaintAt = now
             callGuest(sysevtCb, MSG_PAINT, 0, 0)
             return
@@ -2011,6 +3233,11 @@ class MreMachine(
             if (penCb != 0) {
                 callGuest(penCb, pen.evt, pen.x, pen.y)
             }
+            return
+        }
+        val sockEvt = pendingSockEvents.poll()
+        if (sockEvt != null) {
+            if (sockEvt.first != 0) callGuest(sockEvt.first, sockEvt.second, sockEvt.third, 0)
             return
         }
         val msg = pendingMsgs.poll()
@@ -2841,7 +4068,7 @@ class MreMachine(
                 fillFileinfo(name == "vm_find_next_ext", a1, session)
                 return 0
             }
-            "vm_find_close" -> {
+            "vm_find_close", "vm_find_close_ext" -> {
                 val idx = a0 - 1
                 if (idx in findSessions.indices) {
                     findSessions[idx] = FindSession(emptyList(), 0)
@@ -2893,8 +4120,109 @@ class MreMachine(
                 return 0
             }
             "vm_get_res_header" -> return 0
-            "vm_res_init" -> return 1
-            "vm_res_get_string" -> return 0
+            "vm_res_init", "vm_res_init_with_language" -> {
+                return resInitWithLanguage(a0)
+            }
+            "vm_res_deinit" -> {
+                if (resStringsBlock == 0) return -3
+                resStringsDeinit()
+                return 0
+            }
+            "vm_res_get_string" -> {
+                val addr = resStringsMap[a0] ?: return 0
+                if (a1 != 0) {
+                    var units = 0
+                    while (units < 8192 && memory.read16(addr + units * 2) != 0) units++
+                    memory.write32(a1, (units + 1) * 2)
+                }
+                return addr
+            }
+            "vm_res_get_image_and_size", "vm_res_get_image", "vm_res_get_audio" -> {
+                val ptr = resGetImageCopy(a0)
+                if (ptr != 0 && a1 != 0) {
+                    val e = res2Entry(a0)
+                    if (e != null) memory.write32(a1, e[1])
+                }
+                return ptr
+            }
+            "vm_res_delete" -> {
+                val ptr = resAllocCache.remove(a0) ?: return -3
+                guestFree(ptr)
+                return 0
+            }
+            "vm_create_dyn_array" -> {
+                // struct: block_size@0 init_size@4 inc_size@8 count@12 capacity@16 ptr@20
+                if (a0 < 0 || a1 <= 0 || a2 < 0) return 0
+                val arr = guestAlloc(24, apiScratchBase())
+                if (arr == 0) return 0
+                val dataPtr = guestAlloc(maxOf(a0 * a2, 1), apiScratchBase())
+                if (dataPtr == 0) {
+                    guestFree(arr)
+                    return 0
+                }
+                memory.write32(arr, a2)
+                memory.write32(arr + 4, a0)
+                memory.write32(arr + 8, a1)
+                memory.write32(arr + 12, 0)
+                memory.write32(arr + 16, a0)
+                memory.write32(arr + 20, dataPtr)
+                dynArrayStructs.add(arr)
+                return arr
+            }
+            "vm_dyn_array_add" -> {
+                if (a0 == 0 || a1 == 0) return -1
+                var ptr = memory.read32(a0 + 20)
+                val blockSize = memory.read32(a0)
+                var count = memory.read32(a0 + 12)
+                var capacity = memory.read32(a0 + 16)
+                val incSize = memory.read32(a0 + 8)
+                if (ptr == 0) return -1
+                if (count >= capacity) {
+                    val newCap = capacity + incSize
+                    val newPtr = guestAlloc(maxOf(newCap * blockSize, 1), apiScratchBase())
+                    if (newPtr == 0) return -1
+                    if (count > 0 && blockSize > 0) {
+                        memory.writeBytes(newPtr, memory.readBytes(ptr, count * blockSize))
+                    }
+                    guestFree(ptr)
+                    ptr = newPtr
+                    capacity = newCap
+                    memory.write32(a0 + 16, capacity)
+                    memory.write32(a0 + 20, ptr)
+                }
+                memory.writeBytes(ptr + count * blockSize, memory.readBytes(a1, blockSize))
+                count++
+                memory.write32(a0 + 12, count)
+                return 0
+            }
+            "vm_dyn_array_del" -> {
+                if (a0 == 0) return -1
+                val ptr = memory.read32(a0 + 20)
+                val blockSize = memory.read32(a0)
+                val count = memory.read32(a0 + 12)
+                val idx = a1
+                if (ptr == 0 || idx < 0 || idx >= count) return -1
+                val tail = count - idx - 1
+                if (tail > 0 && blockSize > 0) {
+                    val bytes = memory.readBytes(ptr + (idx + 1) * blockSize, tail * blockSize)
+                    memory.writeBytes(ptr + idx * blockSize, bytes)
+                }
+                memory.write32(a0 + 12, count - 1)
+                return 0
+            }
+            "vm_dyn_array_del_all" -> {
+                if (a0 == 0 || memory.read32(a0 + 20) == 0) return -1
+                memory.write32(a0 + 12, 0)
+                return 0
+            }
+            "vm_free_dyn_array" -> {
+                if (a0 != 0 && dynArrayStructs.remove(a0)) {
+                    val ptr = memory.read32(a0 + 20)
+                    if (ptr != 0) guestFree(ptr)
+                    guestFree(a0)
+                }
+                return 0
+            }
         }
 
         // ---- graphics: layers & canvases ----
@@ -2911,9 +4239,34 @@ class MreMachine(
                     val ext = imageSurfaceExtent(cand)
                     if (ext != null && ext.second == w && ext.third >= h) {
                         canvasPixels = ext.first
+                    } else {
+                        // Guest-supplied canvas buffer (MREmu create_layer_ex:
+                        // signature at buf or buf-VM_CANVAS_DATA_OFFSET).
+                        val sig = findCanvasSignature(cand)
+                        val frame = if (sig != 0) canvasFrame(sig, 0) else null
+                        if (frame != null) canvasPixels = frame.dataAddr
                     }
                 }
                 return addLayer(x, y, w, h, tc, canvasPixels)
+            }
+            "vm_graphic_create_layer_cf" -> {
+                // (cf, x, y, w, h, trans_color*, mode, buf, buf_size) — MREmu
+                // accepts only 16-bit format and creates with trans = -1.
+                if (a0 != 0) return -1
+                val cx = a1.toShort().toInt()
+                val cy = a2.toShort().toInt()
+                val cw = a3 and 0xFFFF
+                val ch = s0 and 0xFFFF
+                var canvasPixels: Int? = null
+                val ext = imageSurfaceExtent(s3)
+                if (ext != null && ext.second == cw && ext.third >= ch) {
+                    canvasPixels = ext.first
+                } else {
+                    val sig = findCanvasSignature(s3)
+                    val frame = if (sig != 0) canvasFrame(sig, 0) else null
+                    if (frame != null) canvasPixels = frame.dataAddr
+                }
+                return addLayer(cx, cy, cw, ch, -1, canvasPixels)
             }
             "vm_graphic_get_blt_layer_count" -> return layers.size
             "vm_graphic_get_layer_buffer" -> {
@@ -2928,50 +4281,60 @@ class MreMachine(
                 return lendPrimaryCanvas()
             }
             "vm_graphic_get_canvas_buffer" -> {
-                return if (imageByCanvas(a0) != null) a0 else lendPrimaryCanvas()
+                return if (a0 != 0) a0 else lendPrimaryCanvas()
             }
             "vm_graph_get_buffer" -> return lendPrimaryCanvas()
-            "vm_graphic_flush_buffer", "vm_graphic_flush_screen", "vm_graph_flush_buffer",
-            "vm_graph_flush_screen" -> {
+            "vm_graphic_flush_buffer", "vm_graph_flush_buffer" -> {
+                // MREmu GraphicOld: flush the lock layer if there is one.
+                if (oldLayer in layers.indices) {
+                    paceFlushLayer()
+                    flushGuestCanvases(listOf(oldLayer))
+                } else {
+                    flushGuestCanvases(null)
+                }
+                return 0
+            }
+            "vm_graphic_flush_screen", "vm_graph_flush_screen" -> {
                 flushGuestCanvases(null)
+                paintRequested = true
                 return 0
             }
             "vm_graphic_flush_layer", "vm_graphic_flush_layer_non_block", "vm_gdi_flush_layer" -> {
                 val count = minOf(ul(a1), MAX_LAYERS.toLong()).toInt()
+                if (count <= 0) return -1
                 val handles = mutableListOf<Int>()
                 var i = 0
                 while (i < count) {
                     val handle = memory.read32(a0 + i * 4)
-                    if (handle in layers.indices) handles.add(handle)
+                    if (handle !in layers.indices) return -1
+                    handles.add(handle)
                     i++
                 }
-                if (handles.isEmpty()) return -1
+                if (name == "vm_graphic_flush_layer") paceFlushLayer()
                 flushGuestCanvases(handles)
                 return 0
             }
-            "vm_graphic_active_layer", "vm_gdi_active_layer" -> {
-                if (layers.isNotEmpty()) {
-                    activeLayer = minOf(ul(a0), (layers.size - 1).toLong()).toInt()
+            "vm_graphic_active_layer" -> {
+                return if (a0 in layers.indices) {
+                    activeLayer = a0
+                    0
                 } else {
-                    activeLayer = 0
+                    -1
                 }
-                return if (name == "vm_gdi_active_layer") activeLayer else a0
+            }
+            "vm_gdi_active_layer" -> {
+                if (a0 in layers.indices) activeLayer = a0
+                return activeLayer
             }
             "vm_dd_active_layer" -> {
-                ensureLayer(a0)
-                if (layers.isNotEmpty()) {
-                    activeLayer = minOf(ul(a0), (layers.size - 1).toLong()).toInt()
-                }
-                return activeLayer
+                if (layers.isEmpty()) ensurePrimaryCanvas()
+                if (a0 in layers.indices) activeLayer = a0
+                return 0
             }
             "vm_graphic_delete_layer", "vm_gdi_delete_layer" -> {
                 val hIndex = a0
-                if (hIndex in layers.indices && (hIndex > 0 || !implicitPrimary)) {
-                    val removed = layers.removeAt(hIndex)
-                    if (removed.guestBuf != 0) guestFree(removed.guestBuf)
-                    if (hIndex < activeLayer) activeLayer--
-                    if (activeLayer >= layers.size) activeLayer = maxOf(0, layers.size - 1)
-                }
+                if (hIndex < 0 || hIndex != layers.size - 1) return -1
+                deleteLayerInternal(hIndex, true)
                 return 0
             }
             "vm_graphic_flatten_layer" -> {
@@ -2997,9 +4360,49 @@ class MreMachine(
                 val layer = layerByHandle(a0) ?: return 0
                 return (layer.x and 0xFFFF) or ((layer.y and 0xFFFF) shl 16)
             }
-            "vm_graphic_set_layer_clip", "vm_graphic_set_clip", "vm_graphic_reset_clip",
-            "vm_dd_set_clip", "vm_dd_reset_clip", "vm_dd_initialize_clip_rect",
-            "vm_graph_initialize_clip_rect", "vm_dd_reset_clip_rect" -> return 0
+            "vm_graphic_set_clip" -> {
+                globalClip = ClipRect(true, a0, a1, a2, a3)
+                return 0
+            }
+            "vm_graphic_reset_clip" -> {
+                globalClip.flag = false
+                return 0
+            }
+            "vm_graphic_set_layer_clip" -> {
+                val layer = layerByHandle(a0) ?: return -1
+                layer.clip = ClipRect(
+                    true,
+                    a1.toShort().toInt(), a2.toShort().toInt(),
+                    a3.toShort().toInt(), s0.toShort().toInt()
+                )
+                return 0
+            }
+            "vm_graphic_get_layer_clip" -> {
+                val layer = layerByHandle(a0) ?: return -1
+                if (a1 == 0) return -1
+                val c = layer.clip
+                memory.write16(a1, c.x1)
+                memory.write16(a1 + 2, c.y1)
+                memory.write16(a1 + 4, c.x2)
+                memory.write16(a1 + 6, c.y2)
+                memory.write8(a1 + 8, if (c.flag) 1 else 0)
+                return 0
+            }
+            "vm_dd_set_clip" -> {
+                globalClip = ClipRect(true, a0, a1, a0 + a2 - 1, a1 + a3 - 1)
+                return 0
+            }
+            "vm_dd_initialize_clip_rect", "vm_dd_reset_clip", "vm_dd_reset_clip_rect",
+            "vm_graph_initialize_clip_rect" -> {
+                globalClip = ClipRect(true, 0, 0, screenW, screenH)
+                return 0
+            }
+            "vm_graphic_translate_layer" -> {
+                val layer = layerByHandle(a0) ?: return -1
+                layer.x = a1
+                layer.y = a2
+                return 0
+            }
             "vm_graphic_set_text_clip" -> {
                 textClip = intArrayOf(a0, a1, a2, a3)
                 return 0
@@ -3009,28 +4412,51 @@ class MreMachine(
                 layerByHandle(a0)?.alpha = minOf(ul(a1), 255L).toInt()
                 return 0
             }
-            "vm_graphic_lock", "vm_graphic_unlock",
+            "vm_graphic_lock" -> {
+                if (oldLayer == -1 && !oldLayerInited) {
+                    oldLayer = addLayer(0, 0, screenW, screenH, -1, null)
+                    globalClip = ClipRect(true, 0, 0, screenW, screenH)
+                }
+                return 0
+            }
+            "vm_graphic_unlock" -> {
+                if (oldLayer in layers.indices) {
+                    paceFlushLayer()
+                    flushGuestCanvases(listOf(oldLayer))
+                    if (!oldLayerInited) {
+                        deleteLayerInternal(oldLayer, true)
+                        oldLayer = -1
+                    }
+                }
+                return 0
+            }
             "vm_gdi_lock_layer_canvas", "vm_gdi_unlock_layer_canvas" -> return 0
             "vm_graphic_clear_layer_bg" -> {
                 val handle = if (a0 < 0) activeLayer else a0
                 val layer = layerByHandle(handle) ?: return -1
-                val key = if (ul(layer.transparentColor) <= 0xFFFFL) layer.transparentColor and 0xFFFF else 0
-                fillLayer(layer, key)
+                val (hasKey, key) = layerTrans(layer)
+                if (!hasKey) return -1
+                val surf = Surface(layer.guestBuf, layer.w, layer.h, 0, true, key, layer, null)
+                fillRectTwoColors(surf, 0, 0, layer.w, layer.h, key, key)
                 return 0
             }
             "vm_graphic_clean" -> {
                 val layer = layers.firstOrNull() ?: return 0
-                layer.buffer.fill(0)
-                if (layer.guestBuf != 0) {
-                    memory.writeBytes(layer.guestBuf, ByteArray(layer.buffer.size * 2))
-                }
+                fillLayer(layer, 0)
+                pushLayerDirty(layer)
                 return 0
             }
             "vm_graph_clean" -> {
-                val ext = surfaceExtent(a0)
-                if (ext != null) {
-                    val buffer = if (ext.first == 0) a0 else ext.first
-                    guestRect(buffer, 0, 0, ext.second, ext.third, a1 and 0xFFFF, true, 0)
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    fillRectTwoColors(surf, 0, 0, surf.w, surf.h, a1 and 0xFFFF, a1 and 0xFFFF)
+                }
+                return 0
+            }
+            "vm_dd_clean" -> {
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    fillRectTwoColors(surf, 0, 0, 1000, 1000, a1 and 0xFFFF, a1 and 0xFFFF)
                 }
                 return 0
             }
@@ -3044,6 +4470,10 @@ class MreMachine(
                 val image = images.firstOrNull { it.canvas == a0 }
                 if (image == null) return -1
                 image.transparent = a1 and 0xFFFF
+                image.transEnabled = true
+                // Reflect into the in-RAM canvas header (cfp flag/trans_color).
+                memory.write8(image.canvas + 12, 1)
+                memory.write32(image.canvas + 24, a1)
                 return 0
             }
             "vm_graphic_get_bits_per_pixel" -> return 2
@@ -3061,7 +4491,22 @@ class MreMachine(
             "vm_graphic_get_screen_width", "vm_graph_get_screen_width" -> return screenW
             "vm_graphic_get_screen_height", "vm_graph_get_screen_height" -> return screenH
             "vm_graphic_is_r2l_state" -> return 0
-            "vm_initialize_screen_buffer", "vm_finalize_screen_buffer" -> return 1
+            "vm_initialize_screen_buffer" -> {
+                if (oldLayer == -1 && !oldLayerInited) {
+                    oldLayer = addLayer(0, 0, screenW, screenH, -1, null)
+                    if (oldLayer != -1) oldLayerInited = true
+                }
+                globalClip = ClipRect(true, 0, 0, screenW, screenH)
+                return 0
+            }
+            "vm_finalize_screen_buffer" -> {
+                if (oldLayerInited) {
+                    if (oldLayer in layers.indices) deleteLayerInternal(oldLayer, true)
+                    oldLayer = -1
+                    oldLayerInited = false
+                }
+                return 0
+            }
             "vm_graphic_load_image", "vm_dd_load_image", "vm_graph_load_image" -> {
                 val handle = loadGuestImage(a0, a1)
                 return if (handle == 0 && name == "vm_graphic_load_image") -1 else handle
@@ -3085,57 +4530,38 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_get_frame_number", "vm_dd_get_frame_number" -> {
-                return if (imageByCanvas(a0) != null) 1 else 0
+                val image = imageByCanvas(a0)
+                if (image != null) return image.frameCount
+                val sig = findCanvasSignature(a0)
+                if (sig != 0) return maxOf(memory.read8(sig + 9), 1)
+                return 0
+            }
+            "vm_graphic_get_canvas_buffer_size" -> {
+                val sig = findCanvasSignature(a0)
+                if (sig == 0) return -1
+                var offset = 12
+                val count = maxOf(memory.read8(sig + 9), 1)
+                var i = 0
+                while (i < count) {
+                    val cfp = sig + offset
+                    offset += 20 + memory.read32(cfp + 16)
+                    i++
+                }
+                return offset
+            }
+            "vm_graphic_get_img_buffer" -> {
+                val sig = findCanvasSignature(a0)
+                if (sig == 0) return 0
+                return canvasFrame(sig, a1)?.dataAddr ?: 0
             }
         }
 
         // ---- graphics: drawing primitives ----
         when (name) {
             "vm_graphic_fill_rect" -> {
-                val x = a1
-                val y = a2
-                val w = a3
-                val h = s0
-                val color = s1 and 0xFFFF
-                if (a0 != 0) {
-                    val target = layers.firstOrNull { it.guestBuf == a0 }
-                    if (target != null) {
-                        // Buffer-pointer form aimed at a layer: fill the
-                        // shadow (RAM is synced in bulk at flush time).
-                        pullLayerPixels(target)
-                        val fx0 = maxOf(x, 0)
-                        val fy0 = maxOf(y, 0)
-                        val fx1 = minOf(x + w, target.w)
-                        val fy1 = minOf(y + h, target.h)
-                        if (fx1 > fx0 && fy1 > fy0) {
-                            fillLayerRect(target, fx0, fy0, fx1, fy1, color)
-                        }
-                    } else {
-                        val active = layerByHandle(activeLayer)
-                        val lw = active?.w ?: screenW
-                        val lh = active?.h ?: screenH
-                        val fx0 = maxOf(x, 0)
-                        val fy0 = maxOf(y, 0)
-                        val fx1 = minOf(x + w, lw)
-                        val fy1 = minOf(y + h, lh)
-                        if (fx1 > fx0 && fy1 > fy0) {
-                            memory.fill565(a0, lw, fx0, fy0, fx1 - fx0, fy1 - fy0, color)
-                        }
-                    }
-                } else {
-                    layerByHandle(activeLayer)?.let { layer ->
-                        var yy = y
-                        val yEnd = minOf(y + h, layer.h)
-                        while (yy < yEnd) {
-                            var xx = x
-                            val xEnd = minOf(x + w, layer.w)
-                            while (xx < xEnd) {
-                                putPixel(layer, xx, yy, color)
-                                xx++
-                            }
-                            yy++
-                        }
-                    }
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    fillRectTwoColors(surf, a1, a2, a3, s0, s1 and 0xFFFF, s2 and 0xFFFF)
                 }
                 return 0
             }
@@ -3147,29 +4573,21 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_fillrect" -> {
-                val layer = layerByHandle(activeLayer) ?: return 0
-                val x = a1 and 0xFFFF
-                val y = a2 and 0xFFFF
-                val w = a3 and 0xFFFF
-                val h = s0 and 0xFFFF
-                val color = s1 and 0xFFFF
-                val fx1 = minOf(x + w, layer.w)
-                val fy1 = minOf(y + h, layer.h)
-                if (fx1 > x && fy1 > y) {
-                    pullLayerPixels(layer)
-                    fillLayerRect(layer, x, y, fx1, fy1, color)
-                }
+                val surf = oldStyleSurface() ?: return 0
+                val color = s0 and 0xFFFF
+                fillRectTwoColors(surf, a0, a1, a2, a3, color, color)
                 return 0
             }
             "vm_graph_fillrect" -> {
-                val x = a1.toShort().toInt()
-                val y = a2.toShort().toInt()
-                val w = a3.toShort().toInt()
-                val h = s0.toShort().toInt()
-                val border = s1 and 0xFFFF
-                guestRect(a0, x, y, w, h, border, false, 0)
-                val fill = s2 and 0xFFFF
-                guestRect(a0, x + 1, y + 1, w - 2, h - 2, fill, true, 0)
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    fillRectTwoColors(
+                        surf,
+                        a1.toShort().toInt(), a2.toShort().toInt(),
+                        a3.toShort().toInt(), s0.toShort().toInt(),
+                        s1 and 0xFFFF, s2 and 0xFFFF
+                    )
+                }
                 return 0
             }
             "vm_dd_fillrect" -> {
@@ -3178,22 +4596,13 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_drawrect" -> {
-                ensurePrimaryCanvas()
-                val layer = layerByHandle(activeLayer) ?: return 0
-                val x = a0.toShort().toInt()
-                val y = a1.toShort().toInt()
-                val w = a2.toShort().toInt()
-                val h = a3.toShort().toInt()
-                val color = s0 and 0xFFFF
-                var yy = y
-                while (yy < y + h) {
-                    var xx = x
-                    while (xx < x + w) {
-                        putPixel(layer, xx, yy, color)
-                        xx++
-                    }
-                    yy++
-                }
+                val surf = oldStyleSurface() ?: return 0
+                guestRect(
+                    surf.dataAddr,
+                    a0.toShort().toInt(), a1.toShort().toInt(),
+                    a2.toShort().toInt(), a3.toShort().toInt(),
+                    s0 and 0xFFFF, false, 0
+                )
                 return 0
             }
             "vm_graphic_rect" -> {
@@ -3221,67 +4630,50 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_fill_ellipse" -> {
-                val x = a1.toShort().toInt()
-                val y = a2.toShort().toInt()
-                val w = a3.toShort().toInt()
-                val h = s0.toShort().toInt()
-                val color = s1 and 0xFFFF
-                if (a0 == 0) {
-                    layerByHandle(activeLayer)?.let { ellipseOnLayer(it, x, y, w, h, color) }
-                } else {
-                    val target = layers.firstOrNull { it.guestBuf == a0 }
-                    if (target != null) {
-                        pullLayerPixels(target)
-                        ellipseOnLayer(target, x, y, w, h, color)
-                    } else {
-                        val active = layerByHandle(activeLayer)
-                        val lw = active?.w ?: screenW
-                        val lh = active?.h ?: screenH
-                        if (w > 0 && h > 0) {
-                            val cx = x + w / 2.0f
-                            val cy = y + h / 2.0f
-                            val rx = w / 2.0f
-                            val ry = h / 2.0f
-                            var py = maxOf(y, 0)
-                            val yEnd = minOf(y + h, lh)
-                            while (py < yEnd) {
-                                val dyn = (py + 0.5f - cy) / ry
-                                val span = 1.0f - dyn * dyn
-                                if (span >= 0f) {
-                                    val halfSpan = rx * kotlin.math.sqrt(span)
-                                    val left = ((cx - halfSpan).roundToInt()).coerceAtLeast(maxOf(x, 0))
-                                    val right = ((cx + halfSpan).roundToInt()).coerceAtMost(minOf(x + w, lw))
-                                    if (right > left) {
-                                        memory.fill565(a0, lw, left, py, right - left, 1, color)
-                                    }
-                                }
-                                py++
-                            }
-                        }
-                    }
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    fillEllipseSurface(
+                        surf,
+                        a1.toShort().toInt(), a2.toShort().toInt(),
+                        a3.toShort().toInt(), s0.toShort().toInt(),
+                        s1 and 0xFFFF
+                    )
+                }
+                return 0
+            }
+            "vm_graphic_ellipse" -> {
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    ellipseOutlineSurface(
+                        surf,
+                        a1.toShort().toInt(), a2.toShort().toInt(),
+                        a3.toShort().toInt(), s0.toShort().toInt(),
+                        s1 and 0xFFFF
+                    )
                 }
                 return 0
             }
             "vm_graphic_fill_ellipse_ex" -> {
                 ensureLayer(a0)
-                val layer = layerByHandle(activeLayer) ?: return 0
+                val layer = layerByHandle(a0) ?: return 0
                 ellipseOnLayer(
                     layer,
                     a1.toShort().toInt(), a2.toShort().toInt(),
                     a3.toShort().toInt(), s0.toShort().toInt(),
-                    s1 and 0xFFFF
+                    globalColor
                 )
                 return 0
             }
             "vm_graphic_line" -> {
-                ensureLayer(a0)
-                val layer = layerByHandle(a0) ?: return 0
-                lineOnLayer(
-                    layer,
-                    a1.toShort().toInt(), a2.toShort().toInt(),
-                    a3.toShort().toInt(), s0.toShort().toInt(),
-                    s1 and 0xFFFF
-                )
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    lineSurface(
+                        surf,
+                        a1.toShort().toInt(), a2.toShort().toInt(),
+                        a3.toShort().toInt(), s0.toShort().toInt(),
+                        s1 and 0xFFFF
+                    )
+                }
                 return 0
             }
             "vm_graphic_line_ex" -> {
@@ -3314,21 +4706,45 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_set_pixel" -> {
-                guestRect(a0, a1.toShort().toInt(), a2.toShort().toInt(), 1, 1, a3 and 0xFFFF, true, 0)
+                val surf = resolveSurfaceOrRaw(a0)
+                if (surf != null) {
+                    val b = clipBox(surf, a1, a2, a1 + 1, a2 + 1)
+                    if (b[2] > b[0] && b[3] > b[1]) {
+                        pullSurface(surf)
+                        surfPixel(surf, a1, a2, a3 and 0xFFFF)
+                    }
+                }
+                return 0
+            }
+            "vm_graphic_set_pixel_ex" -> {
+                val layer = layerByHandle(a0) ?: return 0
+                val surf = Surface(layer.guestBuf, layer.w, layer.h, 0, false, -1, layer, null)
+                val b = clipBox(surf, a1, a2, a1 + 1, a2 + 1)
+                if (b[2] > b[0] && b[3] > b[1]) {
+                    pullSurface(surf)
+                    surfPixel(surf, a1, a2, globalColor)
+                }
                 return 0
             }
             "vm_graphic_setpixel" -> {
-                layerByHandle(activeLayer)?.let {
-                    putPixel(it, a0.toShort().toInt(), a1.toShort().toInt(), a2 and 0xFFFF)
+                val surf = oldStyleSurface()
+                if (surf != null) {
+                    val x = a0.toShort().toInt()
+                    val y = a1.toShort().toInt()
+                    val b = clipBox(surf, x, y, x + 1, y + 1)
+                    if (b[2] > b[0] && b[3] > b[1]) {
+                        pullSurface(surf)
+                        surfPixel(surf, x, y, a2 and 0xFFFF)
+                    }
                 }
                 return 0
             }
             "vm_graphic_get_pixel" -> {
-                val ext = surfaceExtent(a0) ?: return 0
+                val surf = resolveSurfaceOrRaw(a0) ?: return 0
                 val x = a1
                 val y = a2
-                if (x < 0 || y < 0 || x >= ext.second || y >= ext.third) return 0
-                return memory.read16(ext.first + (y * ext.second + x) * 2)
+                if (x < 0 || y < 0 || x >= surf.w || y >= surf.h) return 0
+                return memory.read16(surf.dataAddr + (y * surf.w + x) * 2)
             }
             "vm_graphic_fill_polygon" -> {
                 ensureLayer(a0)
@@ -3451,6 +4867,73 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_get_string_baseline" -> return GLYPH_HEIGHT - 2
+            "vm_graphic_get_char_baseline_alllang" -> return GLYPH_HEIGHT
+            "vm_graphic_get_char_num_in_width" -> {
+                // MREmu: accumulate ch_w+1+gap; report the first char that
+                // straddles the width boundary.
+                val text = readWide(a0, 1024)
+                val width = a1
+                val gap = a3
+                var wAcc = 0
+                var i = 0
+                while (i < text.length) {
+                    val ch = text[i]
+                    if (!ch.isISOControl()) {
+                        val adv = glyphAdvance(ch) + gap
+                        if (width >= wAcc && width < wAcc + adv) return i
+                        wAcc += adv
+                    }
+                    i++
+                }
+                return text.length
+            }
+            "vm_graphic_textout_by_baseline" -> {
+                // MREmu ignores the baseline argument for now.
+                val text = readWide(a3, minOf(ul(s0), 512L).toInt())
+                drawTextAt(a0, text, a1.toShort().toInt(), a2.toShort().toInt(), s1 and 0xFFFF)
+                return 0
+            }
+            "vm_graphic_show_truncated_text" -> {
+                // (dest_layer_handle, x, y, xwidth, st, truncated_symbol, bordered, color)
+                if (a0 !in layers.indices) return 1
+                if (s0 == 0) return 1
+                val x = a1.toShort().toInt()
+                val y = a2.toShort().toInt()
+                val xwidth = a3
+                val st = readWide(s0, 1024)
+                val sym = if (s1 != 0) readWide(s1, 64) else ""
+                val color = s3 and 0xFFFF
+                fun strWidth(t: String): Int {
+                    var acc = 0
+                    for (ch in t) if (!ch.isISOControl()) acc += glyphAdvance(ch)
+                    return acc
+                }
+                if (strWidth(st) <= xwidth) {
+                    drawTextAt(a0, st, x, y, color)
+                    return 0
+                }
+                var truncW = 0
+                var truncN = 0
+                while (truncN < sym.length) {
+                    val cw = glyphAdvance(sym[truncN])
+                    if (truncW + cw > xwidth) break
+                    truncW += cw
+                    truncN++
+                }
+                var textW = 0
+                var textN = 0
+                while (textN < st.length) {
+                    val cw = glyphAdvance(st[textN])
+                    if (textW + cw + truncW > xwidth) break
+                    textW += cw
+                    textN++
+                }
+                drawTextAt(a0, st.substring(0, textN), x, y, color)
+                if (sym.isNotEmpty()) {
+                    drawTextAt(a0, sym.substring(0, truncN), x + textW, y, color)
+                }
+                return 0
+            }
             "vm_graphic_is_use_vector_font" -> return 0
             "vm_get_string_width_height_ex", "vm_graphic_measure_string" -> {
                 val text = readStringGuess(a0)
@@ -3481,7 +4964,7 @@ class MreMachine(
                     var col = 0
                     while (col < image.w) {
                         val v = image.pixels[row * image.w + col].toInt() and 0xFFFF
-                        if (v != image.transparent) {
+                        if (!image.transEnabled || v != image.transparent) {
                             putPixel(layer, a1.toShort().toInt() + col, a2.toShort().toInt() + row, v)
                         }
                         col++
@@ -3500,12 +4983,12 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_blt", "vm_dd_blt", "vm_graph_blt", "vm_gdi_bitblt" -> {
-                guestBlit(a0, a1, a2, a3, s0, s1, s2, s3, 0xFF)
+                guestBlit(a0, a1, a2, a3, s0, s1, s2, s3, 0xFF, stackWord(4))
                 return 0
             }
             "vm_graphic_blt_ex" -> {
                 val alpha = minOf(ul(stackWord(5)), 255L).toInt()
-                guestBlit(a0, a1, a2, a3, s0, s1, s2, s3, alpha)
+                guestBlit(a0, a1, a2, a3, s0, s1, s2, s3, alpha, stackWord(4))
                 return 0
             }
             "vm_dd_img_flood" -> {
@@ -3533,15 +5016,11 @@ class MreMachine(
                 return 0
             }
             "vm_graphic_rotate" -> {
-                if (a0 != 0 && a3 != 0 && (s0 == 0 || s0 == 1)) {
-                    transformCanvas(a0, a1, a2, a3, true, s1)
-                }
+                transformCanvas(a0, a1, a2, a3, true, s1, s0)
                 return 0
             }
             "vm_graphic_mirror" -> {
-                if (a0 != 0 && a3 != 0 && (s0 == 0 || s0 == 1)) {
-                    transformCanvas(a0, a1, a2, a3, false, s1)
-                }
+                transformCanvas(a0, a1, a2, a3, false, s1, s0)
                 return 0
             }
             "vm_graph_mirror" -> {
@@ -3780,9 +5259,59 @@ class MreMachine(
                 return 0
             }
             "vm_get_sys_property" -> return if (a0 == 0x41) 1 else 0
-            "vm_get_sysconf" -> {
-                if (a0 != 0) memory.writeBytes(a0, ByteArray(0x80))
+            "vm_get_utc", "vm_get_current_utc" -> {
+                if (a0 == 0) return -1
+                memory.write32(a0, (System.currentTimeMillis() / 1000L).toInt())
                 return 0
+            }
+            "vm_get_sysconf" -> {
+                if (a0 == 0) return 0
+                val key = normalizeKey("d:\\sysconf.dat")
+                val data = vfsFiles[key]
+                val buf = ByteArray(128)
+                if (data != null && data.size == 128) System.arraycopy(data, 0, buf, 0, 128)
+                memory.writeBytes(a0, buf)
+                return 1
+            }
+            "vm_set_sysconf" -> {
+                if (a0 == 0) return 0
+                val key = normalizeKey("d:\\sysconf.dat")
+                vfsFiles[key] = memory.readBytes(a0, 128)
+                persistKey(key)
+                return 1
+            }
+            "vm_get_app_state_list" -> {
+                if (a0 == 0) return 0
+                val key = normalizeKey("d:\\app_state.dat")
+                val data = vfsFiles[key]
+                val buf = ByteArray(8000)
+                if (data != null && data.size == 8000) System.arraycopy(data, 0, buf, 0, 8000)
+                memory.writeBytes(a0, buf)
+                return 1
+            }
+            "vm_set_app_state_list" -> {
+                if (a0 == 0) return 0
+                val key = normalizeKey("d:\\app_state.dat")
+                vfsFiles[key] = memory.readBytes(a0, 8000)
+                persistKey(key)
+                return 1
+            }
+            "vm_sim_get_prefer_sim_card" -> return 1
+            "vm_start_app", "vm_start_app_with_para" -> {
+                // MREmu pushes a launch event to its AppManager; this host
+                // runs one app per machine, so note it and return (void there).
+                log("vm_start_app requested (single-app host): ${readWide(a0, 256)}")
+                return 0
+            }
+            "vm_input_close_screen", "vm_input_move_cursor_to_start" -> return 0
+            "vm_input_set_editor_title" -> return if (a0 == 0) 0 else 1
+            "vm_srv_sensor_is_available" -> return 0
+            "vm_srv_sensor_start_listen", "vm_srv_sensor_stop_listen",
+            "vm_srv_sensor_enable_mode", "vm_srv_sensor_disable_mode" -> return -1
+            "vm_xml_get_error" -> {
+                val err = xmlLastError
+                xmlLastError = ""
+                return publishNarrowString((err + "\u0000").toByteArray(Charsets.US_ASCII))
             }
             "vm_get_language" -> return 0
             "vm_get_language_ssc", "vm_get_gmobi_language" ->
@@ -3848,11 +5377,70 @@ class MreMachine(
 
         // ---- network (offline stubs with the firmware's failure answers) ----
         when (name) {
-            "vm_is_support_wifi" -> return 0
+            "vm_is_support_wifi" -> return 1
+            "vm_wifi_is_connected" -> return 1
+            "vm_tcp_connect", "vm_tcp_connect_nb" -> {
+                return tcpConnect(readAnsi(a0, 256), a1, a3)
+            }
+            "vm_tcp_close" -> {
+                val st = synchronized(tcpStates) { tcpStates.remove(a0) }
+                if (st != null) {
+                    st.closed = true
+                    try { st.socket.close() } catch (e: Exception) { /* ignore */ }
+                }
+                return 0
+            }
+            "vm_tcp_read" -> return tcpRead(a0, a1, a2)
+            "vm_tcp_write" -> {
+                val st = synchronized(tcpStates) { tcpStates[a0] } ?: return -1
+                return try {
+                    val data = memory.readBytes(a1, maxOf(a2, 0))
+                    val out = st.socket.getOutputStream()
+                    out.write(data)
+                    out.flush()
+                    a2
+                } catch (e: Exception) {
+                    -1
+                }
+            }
+            "vm_udp_create" -> return udpCreate(a0, a2)
+            "vm_udp_sendto" -> return udpSendto(a0, a1, a2, a3)
+            "vm_udp_recvfrom" -> return udpRecvfrom(a0, a1, a2, a3)
+            "vm_udp_close" -> {
+                udpSockets.remove(a0)?.let {
+                    try { it.close() } catch (e: Exception) { /* ignore */ }
+                }
+                udpCallbacks.remove(a0)
+                synchronized(udpPacketsLock) { udpPackets.remove(a0) }
+                return 0
+            }
+            "vm_soc_get_host_by_name" -> {
+                // (apn, host, result, callback) — MREmu resolves directly for
+                // IP literals and async otherwise; resolve synchronously here
+                // and fill vm_soc_dns_result {address[5], num, error_cause}.
+                if (a1 == 0 || a2 == 0) return -10
+                val host = readAnsi(a1, 256)
+                try {
+                    val v4 = InetAddress.getAllByName(host).filterIsInstance<Inet4Address>()
+                    val num = minOf(5, v4.size)
+                    var i = 0
+                    while (i < num) {
+                        memory.writeBytes(a2 + i * 4, v4[i].address)
+                        i++
+                    }
+                    memory.write32(a2 + 20, num)
+                    memory.write32(a2 + 24, 0)
+                    return 0
+                } catch (e: Exception) {
+                    memory.write32(a2 + 20, 0)
+                    memory.write32(a2 + 24, -1)
+                    return -1
+                }
+            }
             "vm_http_free_handle", "vm_cancel_all_http_sessions", "vm_cancel_asyn_http_req" -> return 0
             "vm_https_register_wps_cntxt_and_callback" -> return if (a1 != 0) 0 else -1
             "vm_https_send_set_channel_req" -> return 0
-            "vm_tcp_connect", "vm_tcp_connect_nb", "vm_asyn_http_req",
+            "vm_asyn_http_req",
             "vm_get_default_apn_info", "vm_open_wap_url", "vm_get_host_by_name" -> return -1
             "vm_storage_open", "vm_sm_load", "vm_daemon_create_service" -> return -1
         }
@@ -3926,6 +5514,82 @@ class MreMachine(
                 stopAudioTrackOnly()
                 return 0
             }
+            "vm_bitstream_audio_open_pcm" -> {
+                if (a0 == 0) return -1
+                var codec = 0
+                var stereo = 0
+                var bits = 16
+                var freqEnum = 6
+                if (a1 != 0 && a2 != 0) {
+                    // Native (SW): scalar args.
+                    codec = a1
+                    freqEnum = a2
+                    stereo = if (s0 != 0) 1 else 0
+                    bits = s1
+                } else if (a1 != 0) {
+                    // Non-native packed struct.
+                    codec = memory.read8(a1)
+                    stereo = memory.read32(a1 + 4)
+                    bits = memory.read8(a1 + 8)
+                    freqEnum = memory.read8(a1 + 9)
+                }
+                val freq = bitstreamFreq(freqEnum)
+                if (codec != 0 || bits != 16 || freq <= 0) return -1
+                val bs = Bitstream(a0, a1 != 0 && a2 != 0)
+                bs.rate = freq
+                bs.channels = if (stereo != 0) 2 else 1
+                bs.bits = bits
+                val id: Int
+                synchronized(bitstreamLock) {
+                    id = nextBitstreamId++
+                    bitstreams[id] = bs
+                }
+                ensureBitstreamThread()
+                return id
+            }
+            "vm_bitstream_audio_start" -> {
+                val bs = bitstreams[a0] ?: return -1
+                bs.finished = false
+                return 0
+            }
+            "vm_bitstream_audio_pause" -> {
+                val bs = bitstreams[a0] ?: return -1
+                bs.finished = true
+                return 0
+            }
+            "vm_bitstream_audio_stop" -> {
+                val bs = bitstreams[a0] ?: return -1
+                bs.finished = true
+                bs.dataSizeSamples = 0
+                return 0
+            }
+            "vm_bitstream_audio_close" -> {
+                synchronized(bitstreamLock) { bitstreams.remove(a0) }
+                return 0
+            }
+            "vm_bitstream_audio_set_volume" -> {
+                bitstreamVolume6 = a1.coerceIn(0, 6)
+                return 0
+            }
+            "vm_bitstream_audio_get_volume" -> return bitstreamVolume6
+            "vm_bitstream_audio_put_data" -> {
+                val bs = bitstreams[a0] ?: return -1
+                bitstreamPutData(bs, a1, a2)
+                return 0
+            }
+            "vm_bitstream_audio_get_buffer_status" -> {
+                val bs = bitstreams[a0] ?: return -1
+                if (a1 != 0) {
+                    memory.write32(a1, bs.buffer.size)
+                    memory.write32(a1 + 4, bitstreamFreeSamples(bs))
+                }
+                return 0
+            }
+            "vm_bitstream_audio_get_play_time" -> {
+                val bs = bitstreams[a0] ?: return -1
+                return if (bs.channels > 0) (bs.buffer.size - bs.dataSizeSamples) * 1000 / bs.rate else 0
+            }
+            "vm_bitstream_audio_set_play_time" -> return -1
             "vm_midi_pause" -> {
                 midiPaused = true
                 try { bgmTrack?.pause() } catch (e: Exception) { /* ignore */ }

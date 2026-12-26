@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Always-dark Material 3 theme (J2ME Loader look): the app never
-         follows the system day/night setting. -->
-    <style name="Theme.Halah" parent="Theme.Material3.Dark.NoActionBar">
+    <!-- Always-light Material 3 theme: the app never follows the system
+         day/night setting. -->
+    <style name="Theme.Halah" parent="Theme.Material3.Light.NoActionBar">
         <item name="colorPrimary">@color/primary</item>
         <item name="colorOnPrimary">@color/primary_on</item>
         <item name="colorPrimaryDark">@color/primary_dark</item>
@@ -19,6 +19,7 @@
         <item name="android:windowBackground">@color/window_bg</item>
         <item name="android:statusBarColor">@color/window_bg</item>
         <item name="android:navigationBarColor">@color/window_bg</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>

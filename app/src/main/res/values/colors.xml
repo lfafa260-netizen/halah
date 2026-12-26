@@ -1,22 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Always-dark palette (J2ME Loader style): deep blue-charcoal surfaces
-     with a bright teal accent on every screen, day and night. -->
+<!-- Light palette ( Material 3 light ): soft blue-grey surfaces, white
+     cards, teal primary. The game screen backdrop stays near-black so the
+     picture letterboxes cleanly. -->
 <resources>
-    <color name="primary">#34D3BE</color>
-    <color name="primary_on">#04211D</color>
-    <color name="primary_dark">#0B1220</color>
-    <color name="secondary">#FBBF24</color>
-    <color name="danger">#F87171</color>
-    <color name="call_green">#22C55E</color>
-    <color name="window_bg">#0B1220</color>
-    <color name="surface">#131C2C</color>
-    <color name="surface_variant">#1C2839</color>
-    <color name="on_surface">#E6EDF7</color>
-    <color name="on_surface_variant">#9FB2C8</color>
-    <color name="outline">#2B3A52</color>
+    <color name="primary">#0E7C6F</color>
+    <color name="primary_on">#FFFFFF</color>
+    <color name="primary_dark">#E3ECF4</color>
+    <color name="secondary">#B45309</color>
+    <color name="danger">#DC2626</color>
+    <color name="call_green">#16A34A</color>
+    <color name="window_bg">#F2F5F9</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface_variant">#E6EDF5</color>
+    <color name="on_surface">#14263E</color>
+    <color name="on_surface_variant">#5B6E86</color>
+    <color name="outline">#C4D2E2</color>
     <color name="screen_bg">#05070A</color>
-    <color name="log_bg">#0B1220</color>
-    <color name="log_text">#7DD3FC</color>
-    <color name="icon_tile_bg">#0F3D39</color>
-    <color name="icon_tile_fg">#5EEAD4</color>
+    <color name="log_bg">#FFFFFF</color>
+    <color name="log_text">#33526E</color>
+    <color name="icon_tile_bg">#CCFBF1</color>
+    <color name="icon_tile_fg">#0F766E</color>
 </resources>
