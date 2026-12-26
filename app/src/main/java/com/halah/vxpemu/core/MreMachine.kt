@@ -1298,7 +1298,7 @@ class MreMachine(
     /** Split an animated GIF into full-canvas frames (MREmu load_image_gif). */
     private fun decodeGifFrames(data: ByteArray): List<DecodedFrame>? {
         val movie = try {
-            android.graphics.Movie.decodeByteArray(data)
+            android.graphics.Movie.decodeByteArray(data, 0, data.size)
         } catch (e: Exception) {
             null
         } ?: return null
@@ -2841,7 +2841,8 @@ class MreMachine(
         val th = Thread {
             var track: AudioTrack? = null
             var trackKey = ""
-            while (bitstreamRunning) {
+            var stopLoop = false
+            while (bitstreamRunning && !stopLoop) {
                 var chunk: ShortArray? = null
                 var mainBits: Bitstream? = null
                 synchronized(bitstreamLock) {
@@ -2850,7 +2851,7 @@ class MreMachine(
                             bitstreamLock.wait(50L)
                         } catch (e: InterruptedException) {
                             Thread.currentThread().interrupt()
-                            break
+                            stopLoop = true
                         }
                     } else {
                         mainBits = bitstreams.values.firstOrNull { it.dataSizeSamples > 0 && !it.finished }
