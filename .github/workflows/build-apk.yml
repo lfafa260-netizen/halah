@@ -47,9 +47,16 @@ jobs:
 
       - name: Install Gradle 8.9 and generate wrapper
         run: |
+          set +e
           curl -L --fail --retry 6 --retry-all-errors --retry-delay 10 --connect-timeout 30 -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.9-bin.zip
+          curl_code=$?
+          if [ $curl_code -ne 0 ]; then echo "::error::curl gradle.zip exit=$curl_code"; exit $curl_code; fi
           unzip -q /tmp/gradle.zip -d /tmp
-          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin
+          /tmp/gradle-8.9/bin/gradle wrapper --gradle-version 8.9 --distribution-type bin > /tmp/wrapper.log 2>&1
+          code=$?
+          grep -E "error:|FAILED|What went wrong|Could not|e: " /tmp/wrapper.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+          tail -40 /tmp/wrapper.log
+          exit $code
 
       - name: Build debug APK (installable, debug-signed)
         run: |

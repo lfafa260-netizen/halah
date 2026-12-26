@@ -23,10 +23,6 @@ android {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
             version = "3.22.1"
-            // Statically link the C++ runtime so libhalah_engine.so is
-            // self-contained (v1.7.0 could fail to load on devices when
-            // the shared STL was not packaged -> force close).
-            arguments += "-DANDROID_STL=c++_static"
         }
     }
 
