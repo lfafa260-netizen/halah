@@ -71,9 +71,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         handleViewIntent(intent)
-        refreshGames()
         Diag.mark("main:shown")
         showCrashLogIfAny()
+        refreshGames()
     }
 
     override fun onDestroy() {

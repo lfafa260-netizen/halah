@@ -1,6 +1,7 @@
 package com.halah.vxpemu
 
 import android.app.Application
+import android.widget.Toast
 import java.io.File
 
 /**
@@ -12,6 +13,16 @@ class HalahApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         Diag.begin(this)
+        Diag.previousTail()?.let { _ ->
+            try {
+                Toast.makeText(
+                    this,
+                    "Sesi sebelumnya berakhir tidak normal pada tahap: ${Diag.lastStage()}",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (t: Throwable) {
+            }
+        }
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
