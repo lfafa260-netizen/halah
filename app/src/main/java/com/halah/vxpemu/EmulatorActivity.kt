@@ -40,6 +40,7 @@ class EmulatorActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_emulator)
+        Diag.mark("emu:onCreate")
 
         screenView = findViewById(R.id.screenView)
         statusText = findViewById(R.id.statusText)
@@ -76,6 +77,7 @@ class EmulatorActivity : AppCompatActivity() {
             finish()
             return
         }
+        Diag.mark("emu:machine-ok")
         screenView.setImageBitmap(machine.frameBitmap)
 
         bindKey(R.id.btnLsk, MreMachine.KEY_LSK)
@@ -146,7 +148,9 @@ class EmulatorActivity : AppCompatActivity() {
     private fun startGuestThread(demo: Boolean) {
         val thread = Thread({
             try {
+                Diag.mark("emu:guest-start")
                 machine.start()
+                Diag.mark("emu:guest-started")
                 var lastUiAt = 0L
                 var shownFrameVersion = -1
                 while (running) {
@@ -221,6 +225,7 @@ class EmulatorActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        Diag.end()
         running = false
         try {
             machine.releaseAudio()

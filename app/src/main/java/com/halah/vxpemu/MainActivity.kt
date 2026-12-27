@@ -27,7 +27,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var library: GameLibrary
 
     @Volatile private var scanning = false
-    private var crashCaptureInstalled = false
 
     // Folder import (J2ME-Loader style): pick a folder once; every game
     // inside it (recursive) is listed with its package name and icon.
@@ -50,7 +49,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        installCrashCapture()
         setContentView(R.layout.activity_main)
         library = GameLibrary(this)
 
@@ -74,7 +72,13 @@ class MainActivity : AppCompatActivity() {
 
         handleViewIntent(intent)
         refreshGames()
+        Diag.mark("main:shown")
         showCrashLogIfAny()
+    }
+
+    override fun onDestroy() {
+        Diag.end()
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -295,46 +299,35 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    // ---------- crash capture (diagnostics for native/library faults) ----------
-
-    private fun installCrashCapture() {
-        if (crashCaptureInstalled) return
-        crashCaptureInstalled = true
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            try {
-                val text = buildString {
-                    append("Crash thread: ${thread.name}\n")
-                    append(throwable.toString()).append('\n')
-                    append(throwable.stackTraceToString())
-                }
-                File(filesDir, "crash.log").writeText(text.take(12000))
-            } catch (ignored: Throwable) {
-            }
-            if (previous != null) {
-                previous.uncaughtException(thread, throwable)
-            } else {
-                kotlin.system.exitProcess(1)
-            }
-        }
-    }
-
     private fun showCrashLogIfAny() {
         val crashFile = File(filesDir, "crash.log")
-        val text = try {
+        val crashText = try {
             if (crashFile.exists() && crashFile.length() > 0) crashFile.readText() else null
         } catch (t: Throwable) {
             null
-        } ?: return
+        }
         try {
             crashFile.delete()
         } catch (t: Throwable) {
         }
+        val diagText = Diag.previousTail()
+        val text = buildString {
+            if (!crashText.isNullOrBlank()) {
+                append(crashText.take(3000))
+                append("\n\n")
+            }
+            if (!diagText.isNullOrBlank()) {
+                append("Tahap terakhir sebelum app tertutup:\n")
+                append(diagText.takeLast(2500))
+            }
+        }.trim()
+        if (text.isEmpty()) return
+        val title = if (!crashText.isNullOrBlank()) "Crash sebelumnya" else "Sesi sebelumnya berakhir tidak normal"
         gameList.post {
             try {
                 AlertDialog.Builder(this, com.google.android.material.R.style.ThemeOverlay_Material3_Dialog)
-                    .setTitle("Crash sebelumnya")
-                    .setMessage(text.take(4000))
+                    .setTitle(title)
+                    .setMessage(text)
                     .setPositiveButton("Tutup", null)
                     .show()
             } catch (t: Throwable) {

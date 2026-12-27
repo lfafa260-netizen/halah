@@ -1,5 +1,6 @@
 package com.halah.vxpemu.core
 
+import com.halah.vxpemu.Diag
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -1920,6 +1921,7 @@ class MreMachine(
     // (e.g. library/symbol problem on a device); the Kotlin loop below
     // is the fallback and must never be skipped due to a native error.
     private var nativeBlitOk = true
+    private var nativeBlitTraced = false
 
     private fun genericBlit(
         dstSurf: Surface, srcData: Int, srcW: Int, srcH: Int, srcFmt: Int, srcTrans: Int,
@@ -1939,10 +1941,14 @@ class MreMachine(
             stX + bw <= dstSurf.w && stY + bh <= dstSurf.h &&
             srcX0 + bw <= srcW && srcY0 + bh <= srcH
         if (nativeBlitOk && inBounds) {
+            if (!nativeBlitTraced) {
+                nativeBlitTraced = true
+                Diag.mark("blit:native-first")
+            }
             val done = try {
                 memory.blitRgba(
-                    dstSurf.dataAddr, dstSurf.w, dstSurf.format, dstTrans,
-                    srcData, srcW, srcFmt, srcTrans,
+                    dstSurf.dataAddr, dstSurf.w, dstSurf.h, dstSurf.format, dstTrans,
+                    srcData, srcW, srcH, srcFmt, srcTrans,
                     stX, stY, srcX0, srcY0, bw, bh, ga, hasAlpha
                 )
             } catch (t: Throwable) {
@@ -1950,6 +1956,7 @@ class MreMachine(
                 false
             }
             if (done) {
+                Diag.mark("blit:native-ok")
                 dstSurf.layer?.let { pullLayerPixels(it) }
                 return
             }

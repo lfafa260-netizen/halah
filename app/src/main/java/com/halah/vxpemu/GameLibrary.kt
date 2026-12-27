@@ -300,6 +300,7 @@ class GameLibrary(private val context: Context) {
             }
         }
 
+        Diag.mark("scan:done:" + entries.size)
         val sorted = entries.sortedBy { it.displayName.lowercase() }
         saveEntries(sorted)
         return sorted
@@ -380,6 +381,7 @@ class GameLibrary(private val context: Context) {
     }
 
     private fun parseMeta(entry: GameEntry) {
+        Diag.mark("parse:" + entry.fileName)
         entry.metaParsed = true
         val lowerFile = entry.fileName.lowercase()
         val fallbackName = if (lowerFile.endsWith(".vxp") || lowerFile.endsWith(".axf")) {
@@ -441,15 +443,23 @@ class GameLibrary(private val context: Context) {
         val entries = pkg.resources.entries
         if (entries.isEmpty()) return null
 
+        // Hard cap on native image-decode attempts: decoding arbitrary
+        // game-supplied bytes through Skia is the riskiest operation in
+        // the scanner, so try only a few well-named candidates (bounds
+        // decode first, then the real decode at sane dimensions).
+        var attempts = 0
+
         fun decodeEntry(e: ResEntry): Bitmap? {
+            if (attempts >= 4) return null
             val start = e.offset
             val endLog = start.toLong() + e.size.toLong()
             if (start < 0 || e.size < 100 || e.size > 2 * 1024 * 1024 || endLog > image.size) return null
+            attempts++
             val slice = image.copyOfRange(start, start + e.size)
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             try {
                 BitmapFactory.decodeByteArray(slice, 0, slice.size, opts)
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
                 return null
             }
             val w = opts.outWidth
@@ -457,9 +467,10 @@ class GameLibrary(private val context: Context) {
             if (w <= 0 || h <= 0 || w > 512 || h > 512) return null
             opts.inJustDecodeBounds = false
             opts.inPreferredConfig = Bitmap.Config.ARGB_8888
+            opts.inSampleSize = if (maxOf(w, h) > 256) 2 else 1
             return try {
                 BitmapFactory.decodeByteArray(slice, 0, slice.size, opts)
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
                 null
             }
         }
@@ -475,20 +486,7 @@ class GameLibrary(private val context: Context) {
                 decodeEntry(e)?.let { return it }
             }
         }
-        var best: Bitmap? = null
-        var bestScore = Int.MAX_VALUE
-        for (e in entries) {
-            val bmp = decodeEntry(e) ?: continue
-            val score = kotlin.math.abs(bmp.width * bmp.height - 96 * 96)
-            if (score < bestScore) {
-                bestScore = score
-                best?.recycle()
-                best = bmp
-            } else {
-                bmp.recycle()
-            }
-        }
-        return best
+        return null
     }
 
     companion object {

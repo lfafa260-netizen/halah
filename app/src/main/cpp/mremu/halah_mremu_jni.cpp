@@ -17,8 +17,8 @@
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_halah_vxpemu_core_GuestMemory_nativeBltRgba(
     JNIEnv* env, jobject thiz, jlong handle,
-    jint dst, jint dst_stride, jint dst_fmt, jint dst_trans,
-    jint src, jint src_stride, jint src_fmt, jint src_trans,
+    jint dst, jint dst_stride, jint dst_h, jint dst_fmt, jint dst_trans,
+    jint src, jint src_stride, jint src_h, jint src_fmt, jint src_trans,
     jint dx, jint dy, jint sx, jint sy, jint w, jint h,
     jint alpha, jint has_alpha) {
     (void)env;
@@ -30,6 +30,16 @@ Java_com_halah_vxpemu_core_GuestMemory_nativeBltRgba(
         return JNI_FALSE;
     // Cap the staging buffers (16M pixels is far beyond any MRE canvas).
     if ((int64_t)w * (int64_t)h > 16 * 1024 * 1024)
+        return JNI_FALSE;
+    // Full rect validation against the surface extents (defence in
+    // depth; the Kotlin caller checks too, but a bad rect must never
+    // reach the staging loops — on device it would allocate wild
+    // guest pages and could OOM-kill the process).
+    if (dx < 0 || dy < 0 || sx < 0 || sy < 0)
+        return JNI_FALSE;
+    if ((int64_t)dx + w > dst_stride || (int64_t)sx + w > src_stride)
+        return JNI_FALSE;
+    if ((int64_t)dy + h > (int64_t)dst_h || (int64_t)sy + h > (int64_t)src_h)
         return JNI_FALSE;
 
     const int sbpp = color_format_size((vm_graphic_color_famat)src_fmt);
