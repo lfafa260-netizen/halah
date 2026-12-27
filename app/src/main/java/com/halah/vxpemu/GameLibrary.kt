@@ -187,7 +187,7 @@ class GameLibrary(private val context: Context) {
         val out = mutableListOf<DocHit>()
         val rootId = try {
             DocumentsContract.getTreeDocumentId(treeUri)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             return out
         }
         val projection = arrayOf(
@@ -197,43 +197,63 @@ class GameLibrary(private val context: Context) {
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
+        var dirsVisited = 0
+        var rowsScanned = 0
 
         fun walk(dirId: String, depth: Int) {
-            if (depth > 8 || out.size > 5000) return
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+            if (depth > 8 || out.size > 5000 || dirsVisited > 500 || rowsScanned > 200_000) return
+            dirsVisited++
+            val childrenUri = try {
+                DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId)
+            } catch (t: Throwable) {
+                return
+            }
             val cursor = try {
                 context.contentResolver.query(childrenUri, projection, null, null, null)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 null
             } ?: return
-            cursor.use { c ->
-                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
-                if (idIdx < 0 || nameIdx < 0) return
-                while (c.moveToNext()) {
-                    val docId = c.getString(idIdx) ?: continue
-                    val name = c.getString(nameIdx) ?: continue
-                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "" else ""
-                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                        walk(docId, depth + 1)
-                    } else if (name.endsWith(".vxp", true) || name.endsWith(".axf", true)) {
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        out.add(
-                            DocHit(
-                                docUri.toString(), name,
-                                if (sizeIdx >= 0) c.getLong(sizeIdx) else -1L,
-                                if (modIdx >= 0) c.getLong(modIdx) else 0L
-                            )
-                        )
+            try {
+                cursor.use { c ->
+                    val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    if (idIdx < 0 || nameIdx < 0) return
+                    while (c.moveToNext()) {
+                        rowsScanned++
+                        if (rowsScanned > 200_000) return
+                        try {
+                            val docId = c.getString(idIdx) ?: continue
+                            val name = c.getString(nameIdx) ?: continue
+                            val mime = if (mimeIdx >= 0) c.getString(mimeIdx) ?: "" else ""
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                                walk(docId, depth + 1)
+                            } else if (name.endsWith(".vxp", true) || name.endsWith(".axf", true)) {
+                                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                out.add(
+                                    DocHit(
+                                        docUri.toString(), name,
+                                        if (sizeIdx >= 0) c.getLong(sizeIdx) else -1L,
+                                        if (modIdx >= 0) c.getLong(modIdx) else 0L
+                                    )
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            // Skip a malformed row; keep scanning siblings.
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                // Provider died or returned a broken cursor: stop this branch.
             }
         }
 
-        walk(rootId, 0)
+        try {
+            walk(rootId, 0)
+        } catch (t: Throwable) {
+        }
         return out
     }
 
@@ -243,6 +263,7 @@ class GameLibrary(private val context: Context) {
      * Safe to call on every refresh; call from a background thread.
      */
     fun refreshEntries(): List<GameEntry> {
+        Diag.mark("scan:start")
         val bySource = LinkedHashMap<String, GameEntry>()
         for (e in loadEntries()) bySource[e.source] = e
 
@@ -263,11 +284,32 @@ class GameLibrary(private val context: Context) {
             }
         }
 
-        // Folder games.
+        // Folder games. Each tree is permission-checked first and
+        // scanned behind its own guard: a revoked or unreadable grant
+        // (or a broken provider) skips that folder instead of failing
+        // the whole refresh — the app always opens.
         val excluded = excludedUris()
         for (treeStr in folderUris()) {
             val treeUri = Uri.parse(treeStr)
-            for (hit in scanTree(treeUri)) {
+            val granted = try {
+                context.contentResolver.persistedUriPermissions.any {
+                    it.uri.toString() == treeStr && it.isReadPermission
+                }
+            } catch (t: Throwable) {
+                false
+            }
+            if (!granted) {
+                Diag.mark("scan:skip-noperm")
+                continue
+            }
+            val hits = try {
+                scanTree(treeUri)
+            } catch (t: Throwable) {
+                Diag.mark("scan:folder-failed:" + t.message)
+                emptyList()
+            }
+            Diag.mark("scan:folder:" + hits.size)
+            for (hit in hits) {
                 if (hit.uri in excluded) continue
                 val existing = bySource[hit.uri]
                 if (existing == null) {
@@ -303,23 +345,6 @@ class GameLibrary(private val context: Context) {
             }
         }
 
-        // Icon pass (separate from name parsing): each attempt is
-        // persisted BEFORE any native image decoding happens, so if
-        // decoding a particular game's bytes ever kills the process,
-        // that file is marked tried and never attempted again — the
-        // app self-heals instead of force-closing on every launch.
-        Diag.mark("icons:start")
-        for (e in entries) {
-            if (e.iconFile == null && !e.iconTried) {
-                e.iconTried = true
-                saveEntries(entries)
-                Diag.mark("icon:" + e.fileName)
-                try {
-                    extractAndSaveIcon(e)
-                } catch (t: Throwable) {
-                }
-            }
-        }
         Diag.mark("scan:done:" + entries.size)
         val sorted = entries.sortedBy { it.displayName.lowercase() }
         saveEntries(sorted)
@@ -429,6 +454,39 @@ class GameLibrary(private val context: Context) {
             // Throwable (not just Exception): an OutOfMemoryError while
             // parsing one bad package must not kill the app.
         }
+    }
+
+    /**
+     * Background icon extraction, run after the library is already on
+     * screen. Each attempt is persisted BEFORE native decoding, so a
+     * decoder fault on one file cannot loop: the next launch skips it
+     * and the stage log shows where it stopped. [onDone] runs on this
+     * background thread when finished (results already saved).
+     */
+    fun refreshIcons(entries: List<GameEntry>, onDone: () -> Unit) {
+        Thread {
+            try {
+                Diag.mark("icons:start")
+                for (e in entries) {
+                    if (e.iconFile == null && !e.iconTried) {
+                        e.iconTried = true
+                        saveEntries(entries)
+                        Diag.mark("icon:" + e.fileName)
+                        try {
+                            extractAndSaveIcon(e)
+                        } catch (t: Throwable) {
+                        }
+                        saveEntries(entries)
+                    }
+                }
+                Diag.mark("icons:done")
+            } catch (t: Throwable) {
+            }
+            try {
+                onDone()
+            } catch (t: Throwable) {
+            }
+        }.start()
     }
 
     /**

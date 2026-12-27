@@ -81,15 +81,15 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.3.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.7.3.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.4.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.7.4.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.7.3
+          name: halah-vxp-emulator-v1.7.4
           path: dist/*
           if-no-files-found: error
 
@@ -97,23 +97,24 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.3' }}
-          name: Halah VXP Emulator v1.7.3
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.4' }}
+          name: Halah VXP Emulator v1.7.4
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.7.3
+            ## Halah VXP Emulator v1.7.4
 
             A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **What's new in v1.7.3 (force-close elimination)**
-            - **Self-healing icon extraction:** the remaining uncatchable crash risk at library open was decoding arbitrary game-supplied image bytes through the platform image decoder during the folder scan (a native fault there cannot be caught from Java, and it recurred on every launch). Icon extraction now runs in a separate pass *after* names are parsed, and every attempt is persisted *before* decoding starts — so even in the worst case a single problematic file can close the app at most once and is never retried; all other games keep their icons.
-            - **Unmissable diagnostics:** if a previous session ever ends abnormally, the app now shows a Toast naming the last stage reached, plus the full dialog, *before* the library scan starts — so the failing stage can finally be reported precisely.
-            - Everything from v1.7.2 carries over: stage log in the Application class, bounds-validated native MREmu blit with Kotlin fallback, static C++ runtime (verified: the engine library needs only libm/libdl/libc).
+            **What's new in v1.7.4 (isolation build — stops the force-close)**
+            - **Folder permission handling hardened** (as reported): every imported folder is now checked against the persisted read grants *before* it is read; unreadable or revoked trees are skipped safely, each folder scan runs behind its own guard with directory/row caps, and malformed rows no longer abort a scan. The folder picker launch is guarded too. A folder problem can no longer take the app down.
+            - **Icons after first paint:** the game list (with names) now renders first; icon decoding runs afterwards in the background with per-file attempt persistence (a faulty file is tried at most once).
+            - **Native blit temporarily disabled (bisection):** after several hotfixes the remaining crash is being isolated by elimination. To restore the exact graphics path that ran reliably on devices in v1.6.0, the C++ `master_blt` is off by default in this build and the proven Kotlin blit path is used. The MREmu C++ sources stay compiled in; the native path returns once the app is stable again.
+            - Stage diagnostics (Toast + dialog naming the last stage) remain active if anything still dies.
 
             **Carried over from v1.7.0**
             - **Import by folder, J2ME-Loader style:** pick a folder once and *every* game inside it (recursive, including subfolders) appears in the library with its package name and icon. Manage folders via "Kelola Folder Game".
-            - **MREmu's C++ graphics core:** `Canvas` and `master_blt` ported from XimikBoda/MREmu into `app/src/main/cpp/mremu/`, running natively for every non-RGB565 guest blit.
+            - **MREmu's C++ graphics core sources** are compiled into the APK (`app/src/main/cpp/mremu/`); see above for the temporary bisection switch.
             - MTKCANVAS canvases, honoured clip rects, retained screen buffer, bitstream/res2/socket APIs, light theme, larger game screen with the log hidden during gameplay.
 
             ### How to use
@@ -122,10 +123,10 @@ jobs:
             3. Tap the game in your library to play it on the virtual screen + keypad.
 
             ### Release contents
-            - `halah-vxp-emulator-v1.7.3.apk` — debug-signed APK (installable for testing)
+            - `halah-vxp-emulator-v1.7.4.apk` — debug-signed APK (installable for testing)
             - `checksums-sha256.txt` — SHA-256 checksums
 
             > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, pause it to reveal the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.7.3.apk
+            dist/halah-vxp-emulator-v1.7.4.apk
             dist/checksums-sha256.txt

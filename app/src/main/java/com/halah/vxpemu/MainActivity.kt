@@ -37,8 +37,8 @@ class MainActivity : AppCompatActivity() {
                     contentResolver.takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
-                } catch (e: Exception) {
-                    Toast.makeText(this, "Tidak bisa menyimpan izin folder: ${e.message}", Toast.LENGTH_LONG).show()
+                } catch (t: Throwable) {
+                    Toast.makeText(this, "Tidak bisa menyimpan izin folder: ${t.message}", Toast.LENGTH_LONG).show()
                     return@registerForActivityResult
                 }
                 library.addFolder(uri.toString())
@@ -56,7 +56,11 @@ class MainActivity : AppCompatActivity() {
         emptyText = findViewById(R.id.emptyText)
 
         findViewById<MaterialButton>(R.id.btnPick).setOnClickListener {
-            pickFolder.launch(null)
+            try {
+                pickFolder.launch(null)
+            } catch (t: Throwable) {
+                Toast.makeText(this, "Pemilih folder tidak tersedia: ${t.message}", Toast.LENGTH_LONG).show()
+            }
         }
         findViewById<MaterialButton>(R.id.btnFolders).setOnClickListener {
             showFoldersDialog()
@@ -161,7 +165,20 @@ class MainActivity : AppCompatActivity() {
             }
             scanning = false
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) renderGames(entries)
+                if (!isFinishing && !isDestroyed) {
+                    renderGames(entries)
+                    // Icons decode after the list is already visible, in
+                    // the background, with per-file attempt persistence.
+                    if (entries.any { it.iconFile == null && !it.iconTried }) {
+                        library.refreshIcons(entries) {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    renderGames(library.loadEntries())
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }.start()
     }
