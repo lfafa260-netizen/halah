@@ -70,18 +70,26 @@ jobs:
           tail -30 /tmp/build.log
           exit $code
 
+      - name: Report native library dependencies
+        run: |
+          shopt -s globstar nullglob
+          for so in app/build/intermediates/cmake/**/obj/*/libhalah_engine.so app/build/intermediates/cxx/**/obj/*/libhalah_engine.so; do
+            deps=$(readelf -d "$so" 2>/dev/null | grep NEEDED | sed 's/.*\[//;s/\]//' | tr '\n' ' ')
+            echo "::warning::NEEDED $so : $deps"
+          done
+
       - name: Prepare release assets
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.1.apk"
-          (cd dist && sha256sum halah-vxp-emulator-v1.7.1.apk > checksums-sha256.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/halah-vxp-emulator-v1.7.2.apk"
+          (cd dist && sha256sum halah-vxp-emulator-v1.7.2.apk > checksums-sha256.txt)
           ls -lh dist
           cat dist/checksums-sha256.txt
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: halah-vxp-emulator-v1.7.1
+          name: halah-vxp-emulator-v1.7.2
           path: dist/*
           if-no-files-found: error
 
@@ -89,22 +97,26 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.1' }}
-          name: Halah VXP Emulator v1.7.1
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v1.7.2' }}
+          name: Halah VXP Emulator v1.7.2
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## Halah VXP Emulator v1.7.1
+            ## Halah VXP Emulator v1.7.2
 
             A lightweight **MediaTek MRE (.vxp/.axf)** emulator for Android with a clean Material 3 interface.
 
-            **What's new in v1.7.1 (hotfix)**
-            - **Force-close on open fixed.** The native engine library is now built with the C++ runtime statically linked, so it loads on every device without needing a separate shared STL library. The MREmu C++ blit is additionally guarded at runtime (any failure falls back to the Kotlin implementation instead of crashing), emulator start-up reports errors instead of closing, and library scanning/parsing can no longer take the app down because of a single bad game file. If anything ever does crash, the stack trace is saved and shown on the next launch ("Crash sebelumnya") so it can be reported.
+            **What's new in v1.7.2 (diagnostic hotfix)**
+            - **Crash diagnostics:** the app now records a stage log (library scan, per-game parsing, emulator start, first native blit) and installs its crash handler in the Application class, before any screen. If the app ever dies abnormally — including a native crash, which Java handlers cannot see — the next launch shows a dialog with the last stage reached and the stack trace. Please screenshot that dialog if you ever see it; it pinpoints the failure.
+            - **Icon extraction hardened:** decoding arbitrary image bytes from game packages through the platform decoder is now capped to a few well-named candidates (bounds-check first), instead of trying every resource entry.
+            - **Native blit hardened:** the MREmu C++ blit now receives full surface extents and validates the whole rectangle natively before touching guest memory; any invalid request falls back to the Kotlin implementation.
+            - The engine library continues to be built with the C++ runtime statically linked (self-contained on every device).
+            - The build log now reports each native library's required dependencies (NEEDED entries) for verification.
 
             **Carried over from v1.7.0**
-            - **Import by folder, J2ME-Loader style:** pick a folder once and *every* game inside it (recursive, including subfolders) appears in the library — with the game's own name from its package tag and its real icon extracted from the package resources. Folders can be added, listed and removed ("Kelola Folder Game").
-            - **MREmu's C++ graphics core compiled into the APK:** `Canvas` and the `master_blt` blitter (all format conversions, transparency and alpha blending) ported from XimikBoda/MREmu into `app/src/main/cpp/mremu/`, running natively for every non-RGB565 guest blit.
-            - MTKCANVAS-signed canvases, honoured clip rects, retained screen buffer, bitstream/res2/socket APIs, light theme, larger game screen with the log hidden during gameplay.
+            - **Import by folder, J2ME-Loader style:** pick a folder once and *every* game inside it (recursive, including subfolders) appears in the library with its package name and icon. Manage folders via "Kelola Folder Game".
+            - **MREmu's C++ graphics core:** `Canvas` and `master_blt` ported from XimikBoda/MREmu into `app/src/main/cpp/mremu/`, running natively for every non-RGB565 guest blit.
+            - MTKCANVAS canvases, honoured clip rects, retained screen buffer, bitstream/res2/socket APIs, light theme, larger game screen with the log hidden during gameplay.
 
             ### How to use
             1. Install this APK.
@@ -112,10 +124,10 @@ jobs:
             3. Tap the game in your library to play it on the virtual screen + keypad.
 
             ### Release contents
-            - `halah-vxp-emulator-v1.7.1.apk` — debug-signed APK (installable for testing)
+            - `halah-vxp-emulator-v1.7.2.apk` — debug-signed APK (installable for testing)
             - `checksums-sha256.txt` — SHA-256 checksums
 
             > This is an experimental release: not every .vxp game will run. If a game fails or shows a black screen, pause it to reveal the **Emulator Log** panel on the game screen and include its text in a bug report. Game files are not included.
           files: |
-            dist/halah-vxp-emulator-v1.7.1.apk
+            dist/halah-vxp-emulator-v1.7.2.apk
             dist/checksums-sha256.txt

@@ -126,19 +126,19 @@ class GuestMemory {
      * staged, so callers fall back to the Kotlin loop.
      */
     fun blitRgba(
-        dst: Int, dstStride: Int, dstFmt: Int, dstTrans: Int,
-        src: Int, srcStride: Int, srcFmt: Int, srcTrans: Int,
+        dst: Int, dstStride: Int, dstH: Int, dstFmt: Int, dstTrans: Int,
+        src: Int, srcStride: Int, srcH: Int, srcFmt: Int, srcTrans: Int,
         dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int,
         alpha: Int, hasAlpha: Boolean
     ): Boolean = nativeBltRgba(
-        handle, dst, dstStride, dstFmt, dstTrans,
-        src, srcStride, srcFmt, srcTrans,
+        handle, dst, dstStride, dstH, dstFmt, dstTrans,
+        src, srcStride, srcH, srcFmt, srcTrans,
         dx, dy, sx, sy, w, h, alpha, if (hasAlpha) 1 else 0
     )
 
     private external fun nativeBltRgba(
-        handle: Long, dst: Int, dstStride: Int, dstFmt: Int, dstTrans: Int,
-        src: Int, srcStride: Int, srcFmt: Int, srcTrans: Int,
+        handle: Long, dst: Int, dstStride: Int, dstH: Int, dstFmt: Int, dstTrans: Int,
+        src: Int, srcStride: Int, srcH: Int, srcFmt: Int, srcTrans: Int,
         dx: Int, dy: Int, sx: Int, sy: Int, w: Int, h: Int,
         alpha: Int, hasAlpha: Int
     ): Boolean
