@@ -1917,10 +1917,11 @@ class MreMachine(
         return (oa shl 24) or (r and 0xFF) or ((g and 0xFF) shl 8) or ((b and 0xFF) shl 16)
     }
 
-    // Latched off permanently if the native MREmu blit ever fails
-    // (e.g. library/symbol problem on a device); the Kotlin loop below
-    // is the fallback and must never be skipped due to a native error.
-    private var nativeBlitOk = true
+    // BISECTION (v1.7.4): the native MREmu blit starts DISABLED so the
+    // emulator uses the Kotlin loop that ran reliably on devices in
+    // v1.6.0. (The guard/latch below remains for when it is re-enabled
+    // after the remaining force-close is isolated.)
+    private var nativeBlitOk = false
     private var nativeBlitTraced = false
 
     private fun genericBlit(
