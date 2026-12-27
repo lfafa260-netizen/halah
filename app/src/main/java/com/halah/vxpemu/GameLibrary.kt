@@ -26,7 +26,8 @@ data class GameEntry(
     var modified: Long,
     var iconFile: String?,
     var folderUri: String? = null,
-    var metaParsed: Boolean = false
+    var metaParsed: Boolean = false,
+    var iconTried: Boolean = false
 )
 
 /**
@@ -139,7 +140,8 @@ class GameLibrary(private val context: Context) {
                         modified = o.optLong("modified"),
                         iconFile = if (o.has("icon")) o.optString("icon").ifEmpty { null } else null,
                         folderUri = if (o.has("folder")) o.optString("folder").ifEmpty { null } else null,
-                        metaParsed = o.optBoolean("metaParsed", false)
+                        metaParsed = o.optBoolean("metaParsed", false),
+                        iconTried = o.optBoolean("iconTried", false)
                     )
                 )
             }
@@ -164,6 +166,7 @@ class GameLibrary(private val context: Context) {
                 o.put("icon", e.iconFile ?: "")
                 o.put("folder", e.folderUri ?: "")
                 o.put("metaParsed", e.metaParsed)
+                o.put("iconTried", e.iconTried)
                 arr.put(o)
             }
             libraryFile().writeText(arr.toString())
@@ -300,6 +303,23 @@ class GameLibrary(private val context: Context) {
             }
         }
 
+        // Icon pass (separate from name parsing): each attempt is
+        // persisted BEFORE any native image decoding happens, so if
+        // decoding a particular game's bytes ever kills the process,
+        // that file is marked tried and never attempted again — the
+        // app self-heals instead of force-closing on every launch.
+        Diag.mark("icons:start")
+        for (e in entries) {
+            if (e.iconFile == null && !e.iconTried) {
+                e.iconTried = true
+                saveEntries(entries)
+                Diag.mark("icon:" + e.fileName)
+                try {
+                    extractAndSaveIcon(e)
+                } catch (t: Throwable) {
+                }
+            }
+        }
         Diag.mark("scan:done:" + entries.size)
         val sorted = entries.sortedBy { it.displayName.lowercase() }
         saveEntries(sorted)
@@ -400,26 +420,46 @@ class GameLibrary(private val context: Context) {
                 pkg.info.appName?.trim()?.takeIf { it.isNotEmpty() }?.let {
                     entry.displayName = it.replace('\n', ' ').trim()
                 }
-                val icon = extractIcon(pkg)
-                if (icon != null) {
-                    val scaled = scaleDown(icon, 256)
-                    val iconName = "${entry.id}.png"
-                    try {
-                        FileOutputStream(File(iconsDir(), iconName)).use { out ->
-                            scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
-                        }
-                        entry.iconFile = iconName
-                    } catch (e: Exception) {
-                        entry.iconFile = null
-                    }
-                    if (scaled !== icon) scaled.recycle()
-                    icon.recycle()
-                }
+                // Icons are extracted separately (see extractAndSaveIcon):
+                // decoding game-supplied images is native code that must
+                // never run inside the name-parsing path.
             }
         } catch (t: Throwable) {
             // Keep the filename-based name; the game may still run.
             // Throwable (not just Exception): an OutOfMemoryError while
             // parsing one bad package must not kill the app.
+        }
+    }
+
+    /**
+     * Extracts and caches the game's icon PNG. Called only from the
+     * icon pass, after the attempt has been persisted (iconTried), so
+     * a native decoder fault on this file cannot loop forever.
+     */
+    private fun extractAndSaveIcon(entry: GameEntry) {
+        if (entry.size > MAX_META_BYTES) return
+        val bytes = readEntryBytes(entry) ?: return
+        val pkg = try {
+            val r = VxpLoader.loadPackage(bytes, entry.fileName)
+            if (r is LoadResult.Ok) r.pkg else null
+        } catch (t: Throwable) {
+            null
+        } ?: return
+        val icon = extractIcon(pkg) ?: return
+        try {
+            val scaled = scaleDown(icon, 256)
+            val iconName = "${entry.id}.png"
+            try {
+                FileOutputStream(File(iconsDir(), iconName)).use { out ->
+                    scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                entry.iconFile = iconName
+            } catch (t: Throwable) {
+                entry.iconFile = null
+            }
+            if (scaled !== icon) scaled.recycle()
+            icon.recycle()
+        } catch (t: Throwable) {
         }
     }
 

@@ -1943,7 +1943,7 @@ class MreMachine(
         if (nativeBlitOk && inBounds) {
             if (!nativeBlitTraced) {
                 nativeBlitTraced = true
-                Diag.mark("blit:native-first")
+                Diag.mark("blit:native-first:" + srcFmt + "->" + dstSurf.format)
             }
             val done = try {
                 memory.blitRgba(

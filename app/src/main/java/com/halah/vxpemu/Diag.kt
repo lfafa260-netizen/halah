@@ -16,13 +16,25 @@ object Diag {
 
     private var file: File? = null
     private var previousTail: String? = null
+    private var lastStage: String? = null
 
     @Synchronized
     fun begin(context: Context) {
         try {
             val log = File(context.filesDir, "diag.log")
             if (log.exists() && log.length() > 0) {
-                previousTail = log.readText().takeLast(6000)
+                val text = log.readText()
+                previousTail = text.takeLast(6000)
+                lastStage = text.trimEnd().lines().lastOrNull()
+                // Mirror into crash.log so the startup dialog shows it
+                // even if this object state is lost.
+                try {
+                    File(context.filesDir, "crash.log").appendText(
+                        "\n--- sesi sebelumnya terhenti pada tahap: $lastStage ---\n" +
+                            text.takeLast(3000)
+                    )
+                } catch (t: Throwable) {
+                }
             }
             log.writeText("SESSION-START ${System.currentTimeMillis()}\n")
             file = log
@@ -51,4 +63,6 @@ object Diag {
     }
 
     fun previousTail(): String? = previousTail
+
+    fun lastStage(): String? = lastStage
 }
